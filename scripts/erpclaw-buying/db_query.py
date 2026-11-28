@@ -7,6 +7,10 @@ landed cost vouchers.
 
 Usage: python3 db_query.py --action <action-name> [--flags ...]
 Output: JSON to stdout, exit 0 on success, exit 1 on error.
+
+Modified 2026-11-28 (P-04): cancel paths check for active GL entries
+before reversing and roll back + report on reversal failure
+(A-4.3.10.4).
 """
 import argparse
 import json
@@ -2422,15 +2426,25 @@ def cancel_purchase_receipt(conn, args):
         sys.stderr.write(f"[erpclaw-buying] {e}\n")
         err(f"SLE reversal failed: {e}")
 
-    # Reverse GL
-    try:
-        reversal_gl_ids = reverse_gl_entries(
-            conn,
-            voucher_type="purchase_receipt",
-            voucher_id=args.purchase_receipt_id,
-            posting_date=posting_date,
-        )
-    except ValueError:
+    # Reverse GL (A-4.3.10.4: existence query under the write lock
+    # already held by the SLE reversal above; no exception-text matching.
+    # All reverse_gl_entries failures propagate.)
+    _active_gl = conn.execute(
+        "SELECT COUNT(*) FROM gl_entry WHERE voucher_type = ? "
+        "AND voucher_id = ? AND is_cancelled = 0",
+        ("purchase_receipt", args.purchase_receipt_id)).fetchone()[0]
+    if _active_gl:
+        try:
+            reversal_gl_ids = reverse_gl_entries(
+                conn,
+                voucher_type="purchase_receipt",
+                voucher_id=args.purchase_receipt_id,
+                posting_date=posting_date,
+            )
+        except ValueError as e:
+            conn.rollback()
+            err(f"GL reversal failed: {e}")
+    else:
         reversal_gl_ids = []
 
     # Reverse PO received_qty
@@ -4111,19 +4125,27 @@ def cancel_purchase_invoice(conn, args):
     is_return = bool(pi_dict.get("is_return", 0))
     cancel_voucher_type = "debit_note" if is_return else "purchase_invoice"
 
-    # Reverse GL
-    try:
-        reversal_gl_ids = reverse_gl_entries(
-            conn,
-            voucher_type=cancel_voucher_type,
-            voucher_id=args.purchase_invoice_id,
-            posting_date=posting_date,
-        )
-    except ValueError as e:
-        if to_decimal(pi_dict.get("grand_total", "0")) == 0:
-            reversal_gl_ids = []
-        else:
+    # Reverse GL (A-4.3.10.4: chain head first for write lock, then
+    # existence query; no grand_total gate, no exception-text matching.
+    # All reverse_gl_entries failures propagate.)
+    take_chain_heads(conn, [pi_dict["company_id"]])
+    _active_gl = conn.execute(
+        "SELECT COUNT(*) FROM gl_entry WHERE voucher_type = ? "
+        "AND voucher_id = ? AND is_cancelled = 0",
+        (cancel_voucher_type, args.purchase_invoice_id)).fetchone()[0]
+    if _active_gl:
+        try:
+            reversal_gl_ids = reverse_gl_entries(
+                conn,
+                voucher_type=cancel_voucher_type,
+                voucher_id=args.purchase_invoice_id,
+                posting_date=posting_date,
+            )
+        except ValueError as e:
+            conn.rollback()
             err(f"GL reversal failed: {e}")
+    else:
+        reversal_gl_ids = []
 
     # Stock/COGS GL entries (entry_set="cogs") are reversed by the same call above
     # since reverse_gl_entries finds ALL entries for (voucher_type, voucher_id)
@@ -4928,15 +4950,27 @@ def cancel_landed_cost_voucher(conn, args):
                                          company_id, posting_date, fiscal_year,
                                          negate=True)
 
-    # Reverse the GL (constitutional helper: active mirror rows, originals flagged).
-    try:
-        reversal_gl_ids = reverse_gl_entries(
-            conn,
-            voucher_type="landed_cost_voucher",
-            voucher_id=args.landed_cost_voucher_id,
-            posting_date=posting_date,
-        )
-    except ValueError:
+    # Reverse the GL (A-4.3.10.4: take the chain head first so the
+    # existence query runs under the SQLite write lock — no TOCTOU
+    # window between query and reverse; no exception-text matching.
+    # All reverse_gl_entries failures propagate.)
+    take_chain_heads(conn, [company_id])
+    _active_gl = conn.execute(
+        "SELECT COUNT(*) FROM gl_entry WHERE voucher_type = ? "
+        "AND voucher_id = ? AND is_cancelled = 0",
+        ("landed_cost_voucher", args.landed_cost_voucher_id)).fetchone()[0]
+    if _active_gl:
+        try:
+            reversal_gl_ids = reverse_gl_entries(
+                conn,
+                voucher_type="landed_cost_voucher",
+                voucher_id=args.landed_cost_voucher_id,
+                posting_date=posting_date,
+            )
+        except ValueError as e:
+            conn.rollback()
+            err(f"GL reversal failed: {e}")
+    else:
         reversal_gl_ids = []
 
     q = (Q.update(lcv_t)

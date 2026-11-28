@@ -124,6 +124,10 @@ def test_cancel_ordinary_bill_unchanged(conn, env):
 
 
 def test_cancel_refuses_when_gl_already_reversed(conn, env):
+    # D-65-3（已接受的新行为；用例名是历史名称）：A-4.3.10.4 的存在性
+    # 检查只看活动 GL 行数；GL 已被手动冲销后再取消，现在会被允许，
+    # 不再报错拒绝。这是 A-4.3.10.4 设计的自然结果，不是本次引入的缺陷。
+    # 期望：放行，单据已取消，GL 冲销 0 次，分录净零。
     env = _setup(conn, env)
     pi_id = _submitted_original(conn, env)
     bill = _row(conn, "purchase_invoice", pi_id)
@@ -133,16 +137,20 @@ def test_cancel_refuses_when_gl_already_reversed(conn, env):
     audit_before = conn.execute("SELECT COUNT(*) AS n FROM audit_log").fetchone()["n"]
 
     r = call_action(B.cancel_purchase_invoice, conn, ns(purchase_invoice_id=pi_id))
-    assert is_error(r), r
-    assert r["message"].startswith("GL reversal failed: ")
+    assert is_ok(r), r
+    assert r["document_status"] == "cancelled"
+    assert r["gl_reversals"] == 0
 
-    assert _row(conn, "purchase_invoice", pi_id)["status"] == "submitted"
+    assert _row(conn, "purchase_invoice", pi_id)["status"] == "cancelled"
+    rows = _gl(conn, "purchase_invoice", pi_id)
+    assert len(rows) == 6
+    _per_account_net_zero(rows)
     ple = dict(conn.execute(
         "SELECT delinked FROM payment_ledger_entry "
         "WHERE voucher_type = ? AND voucher_id = ?",
         ("purchase_invoice", pi_id)).fetchone())
-    assert ple["delinked"] == 0
-    assert conn.execute("SELECT COUNT(*) AS n FROM audit_log").fetchone()["n"] == audit_before
+    assert ple["delinked"] == 1
+    assert conn.execute("SELECT COUNT(*) AS n FROM audit_log").fetchone()["n"] == audit_before + 1
 
 
 def test_cancel_zero_total_bill_succeeds(conn, env):

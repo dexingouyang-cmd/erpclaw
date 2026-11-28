@@ -7,6 +7,10 @@ stock entries and reconciliation. Submit posts SLE + GL via shared lib.
 
 Usage: python3 db_query.py --action <action-name> [--flags ...]
 Output: JSON to stdout, exit 0 on success, exit 1 on error.
+
+Modified 2026-11-28 (P-04): cancel_stock_revaluation rolls back
+explicitly on failure branches instead of relying on close-implicit
+rollback (A-4.3.10.3).
 """
 import argparse
 import itertools
@@ -3311,6 +3315,7 @@ def cancel_stock_revaluation(conn, args):
         )
     except ValueError as e:
         sys.stderr.write(f"[erpclaw-inventory] SLE reversal failed: {e}\n")
+        conn.rollback()  # A-4.3.10.3: explicit rollback, not close-implicit
         err(f"SLE reversal failed: {e}")
 
     # Reverse GL entries
@@ -3323,6 +3328,7 @@ def cancel_stock_revaluation(conn, args):
         )
     except ValueError as e:
         sys.stderr.write(f"[erpclaw-inventory] GL reversal failed: {e}\n")
+        conn.rollback()  # A-4.3.10.3: explicit rollback, not close-implicit
         err(f"GL reversal failed: {e}")
 
     # Update status

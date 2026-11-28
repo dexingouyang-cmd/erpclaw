@@ -6,6 +6,10 @@ On submit, posts balanced GL entries via shared lib.
 
 Usage: python3 db_query.py --action <action-name> [--flags ...]
 Output: JSON to stdout, exit 0 on success, exit 1 on error.
+
+Modified 2026-11-28 (P-04): recurring auto-submit runs inside a
+SAVEPOINT so a mid-insert failure cannot leave partial GL rows
+alongside the draft JE (A-4.3.8).
 """
 import argparse
 import calendar
@@ -2024,24 +2028,33 @@ def _process_one_recurring_template(conn, template_id, company_id, as_of_date_st
                     gl_entry["dimensions"] = effective
                 gl_entries.append(gl_entry)
 
-            validate_gl_entries(
-                conn, gl_entries, company_id, posting_date,
-                is_opening=is_opening, voucher_type="journal_entry",
-            )
-            insert_gl_entries(
-                conn, gl_entries,
-                voucher_type="journal_entry", voucher_id=je_id,
-                posting_date=posting_date, company_id=company_id,
-                remarks=remark, is_opening=is_opening,
-            )
-            conn.execute(
-                "UPDATE journal_entry SET status = 'submitted', updated_at = CAST(CURRENT_TIMESTAMP AS TEXT) WHERE id = ?",
-                (je_id,),
-            )
-            je_status = "submitted"
+            # A-4.3.8: savepoint so a mid-insert DB error cannot leave
+            # partial GL rows committed alongside the draft JE.
+            conn.execute("SAVEPOINT recurring_autosubmit")
+            try:
+                validate_gl_entries(
+                    conn, gl_entries, company_id, posting_date,
+                    is_opening=is_opening, voucher_type="journal_entry",
+                )
+                insert_gl_entries(
+                    conn, gl_entries,
+                    voucher_type="journal_entry", voucher_id=je_id,
+                    posting_date=posting_date, company_id=company_id,
+                    remarks=remark, is_opening=is_opening,
+                )
+                conn.execute(
+                    "UPDATE journal_entry SET status = 'submitted', updated_at = CAST(CURRENT_TIMESTAMP AS TEXT) WHERE id = ?",
+                    (je_id,),
+                )
+                conn.execute("RELEASE SAVEPOINT recurring_autosubmit")
+                je_status = "submitted"
+            except (ValueError, Exception) as e:
+                conn.execute("ROLLBACK TO SAVEPOINT recurring_autosubmit")
+                conn.execute("RELEASE SAVEPOINT recurring_autosubmit")
+                sys.stderr.write(f"[erpclaw-journals] Auto-submit failed for {naming}: {e}\n")
+                # JE remains as draft (legacy semantic — the target still succeeds)
         except (ValueError, Exception) as e:
             sys.stderr.write(f"[erpclaw-journals] Auto-submit failed for {naming}: {e}\n")
-            # JE remains as draft (legacy semantic — the target still succeeds)
 
     # Advance next_run_date — CAS-guarded on the value we read so a
     # concurrent advance rolls THIS template back instead of double-posting

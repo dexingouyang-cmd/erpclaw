@@ -7,6 +7,10 @@ Draft->Submit->Cancel lifecycle with GL, SLE, and PLE postings.
 
 Usage: python3 db_query.py --action <action-name> [--flags ...]
 Output: JSON to stdout, exit 0 on success, exit 1 on error.
+
+Modified 2026-11-28 (P-04): cancel_delivery_note checks for active GL
+entries before reversing and rolls back + reports on reversal failure
+(A-4.3.10.4).
 """
 import argparse
 import json
@@ -2245,17 +2249,25 @@ def cancel_delivery_note(conn, args):
             sys.stderr.write(f"[erpclaw-selling] {e}\n")
             err(f"SLE reversal failed: {e}")
 
-        # Reverse GL entries
+        # Reverse GL entries (A-4.3.10.4: existence query under the
+        # chain-head write lock taken above; no exception-text
+        # matching. All reverse_gl_entries failures propagate.)
         reversal_gl_ids = []
-        try:
-            reversal_gl_ids = reverse_gl_entries(
-                conn,
-                voucher_type="delivery_note",
-                voucher_id=args.delivery_note_id,
-                posting_date=posting_date,
-            )
-        except ValueError:
-            reversal_gl_ids = []
+        _active_gl = conn.execute(
+            "SELECT COUNT(*) FROM gl_entry WHERE voucher_type = ? "
+            "AND voucher_id = ? AND is_cancelled = 0",
+            ("delivery_note", args.delivery_note_id)).fetchone()[0]
+        if _active_gl:
+            try:
+                reversal_gl_ids = reverse_gl_entries(
+                    conn,
+                    voucher_type="delivery_note",
+                    voucher_id=args.delivery_note_id,
+                    posting_date=posting_date,
+                )
+            except ValueError as e:
+                conn.rollback()
+                err(f"GL reversal failed: {e}")
 
         # Update DN status
         uq = (Q.update(_t_delivery_note)

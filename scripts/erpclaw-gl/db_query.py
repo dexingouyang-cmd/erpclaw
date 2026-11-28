@@ -6,6 +6,9 @@ cost centers, budgets, naming series.
 
 Usage: python3 db_query.py --action <action-name> [--flags ...]
 Output: JSON to stdout, exit 0 on success, exit 1 on error.
+
+Modified 2026-11-28 (P-04): main() rolls back explicitly on error
+instead of leaving a partial commit behind (A-4.3.10.3).
 """
 import argparse
 import json
@@ -2482,6 +2485,12 @@ def main():
     try:
         ACTIONS[args.action](conn, args)
     except Exception as e:
+        # A-4.3.10.3: explicit rollback before error reporting; never
+        # let a rollback failure mask the original business exception.
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         err(str(e))
     finally:
         conn.close()
