@@ -10,6 +10,8 @@ Output: JSON to stdout, exit 0 on success, exit 1 on error.
 Modified 2026-11-28 (P-04): recurring auto-submit runs inside a
 SAVEPOINT so a mid-insert failure cannot leave partial GL rows
 alongside the draft JE (A-4.3.8).
+Modified 2026-11-28 (P-01): journal entries default to the company
+base currency (resolve_company_currency / _copied_je_currency).
 """
 import argparse
 import calendar
@@ -35,6 +37,7 @@ try:
         insert_gl_entries,
         reverse_gl_entries,
         take_chain_heads,
+        resolve_company_currency,
     )
     from erpclaw_lib.cwip_posting import (
         get_under_construction_asset, cwip_debit_legs, record_cwip_accumulation,
@@ -247,6 +250,17 @@ def _get_je_or_err(conn, journal_entry_id: str) -> dict:
     if not row:
         err(f"Journal entry {journal_entry_id} not found")
     return row_to_dict(row)
+
+
+def _copied_je_currency(conn, je: dict):
+    """Currency/exchange_rate for a new JE derived from an existing one
+    (amend/duplicate). A genuine foreign-currency source (rate != 1) keeps
+    its currency and rate; otherwise the new ordinary voucher takes the
+    company base currency — a historical label alone never decides it."""
+    rate = to_decimal(je.get("exchange_rate") or "1")
+    if rate != Decimal("1") and je.get("currency"):
+        return je["currency"], str(rate)
+    return resolve_company_currency(conn, je["company_id"]), "1"
 
 
 def _get_je_lines(conn, journal_entry_id: str) -> list[dict]:
@@ -464,11 +478,15 @@ def add_journal_entry(conn, args):
     if entry_type not in VALID_ENTRY_TYPES:
         err(f"Invalid entry type '{entry_type}'. Valid: {VALID_ENTRY_TYPES}")
 
-    # Validate company exists
+    # Validate company exists and resolve its base currency for the header.
     q = Q.from_(_t_company).select(_t_company.id).where(_t_company.id == P())
     company = conn.execute(q.get_sql(), (company_id,)).fetchone()
     if not company:
         err(f"Company {company_id} not found")
+    try:
+        company_currency = resolve_company_currency(conn, company_id)
+    except ValueError as e:
+        err(str(e))
 
     # S3 CWIP hook (AVA-43): a --cwip-asset-id JE capitalises cost to a
     # construction-in-progress asset. Validate the asset is under_construction up
@@ -516,10 +534,10 @@ def add_journal_entry(conn, args):
     conn.execute(
         """INSERT INTO journal_entry
            (id, naming_series, posting_date, entry_type, total_debit, total_credit,
-            remark, status, cwip_asset_id, company_id, dimensions_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)""",
+            currency, remark, status, cwip_asset_id, company_id, dimensions_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)""",
         (je_id, naming, posting_date, entry_type,
-         str(total_debit), str(total_credit),
+         str(total_debit), str(total_credit), company_currency,
          args.remark, cwip_asset_id, company_id,
          dimensions_json_text(header_obj)),
     )
@@ -697,6 +715,8 @@ def get_journal_entry(conn, args):
     ok({
         "id": je["id"],
         "naming_series": je["naming_series"],
+        "currency": je.get("currency"),
+        "exchange_rate": je.get("exchange_rate"),
         "dimensions_json": je.get("dimensions_json") or "{}",
         "posting_date": je["posting_date"],
         "entry_type": je["entry_type"],
@@ -760,7 +780,8 @@ def list_journal_entries(conn, args):
 
     q_list = (base.select(
                   je.id, je.naming_series, je.posting_date, je.entry_type,
-                  je.status, je.total_debit, je.total_credit, je.remark)
+                  je.status, je.total_debit, je.total_credit, je.remark,
+                  je.currency, je.exchange_rate)
               .orderby(je.posting_date, order=Order.desc)
               .orderby(je.created_at, order=Order.desc)
               .limit(P()).offset(P()))
@@ -1094,10 +1115,10 @@ def amend_journal_entry(conn, args):
         conn.execute(
             """INSERT INTO journal_entry
                (id, naming_series, posting_date, entry_type, total_debit, total_credit,
-                remark, status, amended_from, company_id, dimensions_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)""",
+                currency, exchange_rate, remark, status, amended_from, company_id, dimensions_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)""",
             (new_je_id, naming, new_posting_date, je["entry_type"],
-             str(total_debit), str(total_credit),
+             str(total_debit), str(total_credit), *_copied_je_currency(conn, je),
              args.remark if args.remark is not None else je.get("remark"),
              je_id, je["company_id"],
              dimensions_json_text(amend_header_obj)),
@@ -1199,10 +1220,10 @@ def duplicate_journal_entry(conn, args):
     conn.execute(
         """INSERT INTO journal_entry
            (id, naming_series, posting_date, entry_type, total_debit, total_credit,
-            remark, status, company_id, dimensions_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)""",
+            currency, exchange_rate, remark, status, company_id, dimensions_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)""",
         (new_je_id, naming, posting_date, je["entry_type"],
-         str(total_debit), str(total_credit),
+         str(total_debit), str(total_credit), *_copied_je_currency(conn, je),
          je.get("remark"), je["company_id"],
          dimensions_json_text(duplicate_header_obj)),
     )
@@ -1341,9 +1362,9 @@ def create_intercompany_je(conn, args):
     conn.execute(
         """INSERT INTO journal_entry
            (id, naming_series, posting_date, entry_type, total_debit, total_credit,
-            remark, status, company_id, dimensions_json)
-           VALUES (?, ?, ?, 'inter_company', ?, ?, ?, 'draft', ?, ?)""",
-        (src_je_id, src_naming, posting_date, amt, amt, description, source_company_id,
+            currency, remark, status, company_id, dimensions_json)
+           VALUES (?, ?, ?, 'inter_company', ?, ?, ?, ?, 'draft', ?, ?)""",
+        (src_je_id, src_naming, posting_date, amt, amt, src_co["default_currency"], description, source_company_id,
          ic_header_text),
     )
     # Source lines
@@ -1369,9 +1390,9 @@ def create_intercompany_je(conn, args):
     conn.execute(
         """INSERT INTO journal_entry
            (id, naming_series, posting_date, entry_type, total_debit, total_credit,
-            remark, status, company_id, dimensions_json)
-           VALUES (?, ?, ?, 'inter_company', ?, ?, ?, 'draft', ?, ?)""",
-        (tgt_je_id, tgt_naming, posting_date, amt, amt, description, target_company_id,
+            currency, remark, status, company_id, dimensions_json)
+           VALUES (?, ?, ?, 'inter_company', ?, ?, ?, ?, 'draft', ?, ?)""",
+        (tgt_je_id, tgt_naming, posting_date, amt, amt, tgt_co["default_currency"], description, target_company_id,
          ic_header_text),
     )
     # Target lines
@@ -1988,10 +2009,10 @@ def _process_one_recurring_template(conn, template_id, company_id, as_of_date_st
     conn.execute(
         """INSERT INTO journal_entry
            (id, naming_series, posting_date, entry_type, total_debit, total_credit,
-            remark, status, company_id, dimensions_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)""",
+            currency, remark, status, company_id, dimensions_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)""",
         (je_id, naming, posting_date, tmpl["entry_type"],
-         str(total_debit), str(total_credit), remark, company_id,
+         str(total_debit), str(total_credit), resolve_company_currency(conn, company_id), remark, company_id,
          dimensions_json_text(generated_header)),
     )
     _insert_lines(conn, je_id, lines)

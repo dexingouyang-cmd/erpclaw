@@ -13,6 +13,8 @@ NEVER commit inside these functions — the caller owns the transaction.
 
 Modified 2026-11-28 (P-05): get_account_balance takes a basis
 parameter ("original" default / "base").
+Modified 2026-11-28 (P-01): multi-currency default and validation
+(resolve_company_currency / assert_currency_usable).
 """
 import hashlib
 import json
@@ -26,6 +28,81 @@ from typing import Optional
 from erpclaw_lib.decimal_utils import to_decimal, amounts_equal, round_currency
 from erpclaw_lib.fx_posting import convert_to_base
 from erpclaw_lib.query import Q, P, Table, rowid_col, update_row
+
+
+_CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
+
+
+def resolve_company_currency(conn: sqlite3.Connection, company_id: str) -> str:
+    """Return the company's base currency, validated for posting.
+
+    The company default_currency must be a non-empty ISO-4217 alpha-3 code.
+    When the currency table is populated, the code must exist there (the
+    table is the runtime registry; an unseeded table falls back to the
+    format check only). Raises ValueError with a clear message otherwise.
+    """
+    row = conn.execute(
+        "SELECT default_currency FROM company WHERE id = ?", (company_id,)
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"Company {company_id} not found")
+    code = row[0]
+    if not code or not _CURRENCY_CODE_RE.match(str(code)):
+        raise ValueError(
+            f"Company {company_id} has an invalid default_currency "
+            f"{code!r}; a 3-letter ISO currency code is required for posting"
+        )
+    try:
+        known = conn.execute("SELECT count(*) FROM currency").fetchone()[0]
+        if known:
+            found = conn.execute(
+                "SELECT enabled FROM currency WHERE code = ?", (code,)
+            ).fetchone()
+            if not found:
+                raise ValueError(
+                    f"Company {company_id} default_currency {code!r} is not "
+                    "a supported currency (not in the currency registry)"
+                )
+            if not found[0]:
+                raise ValueError(
+                    f"Company {company_id} default_currency {code!r} is "
+                    "disabled in the currency registry; new postings are "
+                    "blocked until it is re-enabled"
+                )
+    except sqlite3.Error:
+        pass
+    return str(code)
+
+
+def assert_currency_usable(conn: sqlite3.Connection, code: str) -> None:
+    """Reject a posting currency that is unregistered or disabled.
+
+    When the currency table is populated it is the runtime registry: the
+    code must exist there and be enabled. An empty table keeps the
+    format-only fallback (fresh install before seeding). Raises
+    ValueError with a clear message otherwise.
+    """
+    if not code or not _CURRENCY_CODE_RE.match(str(code)):
+        raise ValueError(f"Invalid currency code {code!r} for posting")
+    try:
+        known = conn.execute("SELECT count(*) FROM currency").fetchone()[0]
+        if not known:
+            return
+        found = conn.execute(
+            "SELECT enabled FROM currency WHERE code = ?", (code,)
+        ).fetchone()
+    except sqlite3.Error:
+        return
+    if not found:
+        raise ValueError(
+            f"Currency {code!r} is not a supported currency "
+            "(not in the currency registry)"
+        )
+    if not found[0]:
+        raise ValueError(
+            f"Currency {code!r} is disabled in the currency registry; "
+            "new postings in this currency are blocked"
+        )
 
 
 # --- Helper: fetch account row ---
@@ -600,7 +677,12 @@ def insert_gl_entries(
                     f"Use asset capitalization workflow instead."
                 )
 
-    # 4b. Auto-compute base amounts for multi-currency entries
+    # 4b. Auto-compute base amounts for multi-currency entries.
+    # Currency resolution: an entry without an explicit currency takes the
+    # company's base currency. An explicit currency that differs from the
+    # base is only legitimate with a real exchange rate (!= 1); with rate 1
+    # it would mislabel base-currency amounts, so it is rejected.
+    _base_currency = resolve_company_currency(conn, company_id)
     for entry in entries:
         rate = to_decimal(entry.get("exchange_rate", "1"))
         if rate <= 0:
@@ -608,6 +690,19 @@ def insert_gl_entries(
                 "GL Validation Failed: exchange_rate must be > 0, "
                 f"got {rate} for account {entry.get('account_id')}"
             )
+        _explicit_currency = entry.get("currency")
+        if _explicit_currency:
+            assert_currency_usable(conn, _explicit_currency)
+        if _explicit_currency and _explicit_currency != _base_currency:
+            if rate == Decimal("1"):
+                raise ValueError(
+                    "GL Validation Failed: entry currency "
+                    f"{_explicit_currency!r} does not match company base "
+                    f"currency {_base_currency!r} and no exchange rate was "
+                    "provided; refusing to mislabel the posting currency"
+                )
+        elif not _explicit_currency:
+            entry["currency"] = _base_currency
         if rate != Decimal("1"):
             debit = to_decimal(entry.get("debit", "0"))
             credit = to_decimal(entry.get("credit", "0"))

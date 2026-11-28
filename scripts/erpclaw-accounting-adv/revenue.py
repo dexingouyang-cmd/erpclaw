@@ -3,6 +3,9 @@
 Actions for revenue contracts, performance obligations, variable consideration,
 and revenue schedules (4 tables, 14 actions).
 Imported by db_query.py (unified router).
+
+Modified 2026-11-28 (P-01): revenue recognition defaults to the
+company base currency instead of hard-coded "USD".
 """
 import os
 import re
@@ -20,7 +23,7 @@ try:
     from erpclaw_lib.audit import audit
     from erpclaw_lib.query import Case, DecimalSum, Field, P, Q, Table, dynamic_update, fn, update_row
     from erpclaw_lib.query_helpers import resolve_company_id, resolve_scope_company
-    from erpclaw_lib.gl_posting import insert_gl_entries
+    from erpclaw_lib.gl_posting import insert_gl_entries, resolve_company_currency
 
     ENTITY_PREFIXES.setdefault("revenue_contract", "RCON-")
 except ImportError:
@@ -81,7 +84,9 @@ def _recognition_accounts(conn, args, company_id):
     deferred_id = getattr(args, "deferred_revenue_account_id", None)
     revenue_id = getattr(args, "revenue_account_id", None)
     cost_center_id = getattr(args, "cost_center_id", None)
-    currency = getattr(args, "currency", None) or "USD"
+    # Default to the company base currency (validated); an explicit
+    # --currency is passed through and still checked by gl_posting.
+    currency = getattr(args, "currency", None) or resolve_company_currency(conn, company_id)
     if not deferred_id or not revenue_id:
         err("--deferred-revenue-account-id and --revenue-account-id are required: "
             "recognizing revenue posts DR deferred revenue / CR revenue")
