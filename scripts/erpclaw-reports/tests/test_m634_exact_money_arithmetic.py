@@ -99,8 +99,12 @@ def _extra_account(conn, company_id, name, number, root_type, account_type):
 
 def _gl(conn, account_id, posting_date, debit, credit, cancelled=0,
         party_type=None, party_id=None, cost_center_id=None):
+    # A-3.3 基准列语义（D-65-2）：夹具直接插 gl_entry 行时，基准列与
+    # 原币列填相同值（单币种夹具，汇率为 1），否则 P-02 改读基准列后
+    # 报表求和为 0。
     row = {"id": _u(), "posting_date": posting_date,
            "account_id": account_id, "debit": debit, "credit": credit,
+           "debit_base": debit, "credit_base": credit,
            "voucher_type": "journal_entry", "voucher_id": _u(),
            "is_cancelled": cancelled}
     if party_type is not None:

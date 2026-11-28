@@ -6,6 +6,9 @@ payment_ledger_entry, account, budget, fiscal_year, etc.
 
 Usage: python3 db_query.py --action <action-name> [--flags ...]
 Output: JSON to stdout, exit 0 on success, exit 1 on error.
+
+Modified 2026-11-28 (P-02): report sums use base-currency columns
+(debit_base/credit_base) and outputs carry currency.
 """
 import argparse
 import csv
@@ -66,6 +69,16 @@ def _d(val) -> Decimal:
 def _s(d: Decimal) -> str:
     """Format a Decimal to string for output."""
     return str(round_currency(d))
+
+
+def _company_currency(conn, company_id):
+    """Company base currency for report labelling (amounts are base-currency)."""
+    if not company_id:
+        return None
+    row = conn.execute(
+        "SELECT default_currency FROM company WHERE id = ?", (company_id,)
+    ).fetchone()
+    return row["default_currency"] if row else None
 
 
 def _parse_json_arg(value, name):
@@ -179,8 +192,8 @@ def trial_balance(conn, args):
         if from_date:
             # Raw SQL: COALESCE(decimal_sum(...), '0') with aliased columns kept for clarity
             opening = conn.execute(
-                """SELECT COALESCE(decimal_sum(debit), '0') as d,
-                          COALESCE(decimal_sum(credit), '0') as c
+                """SELECT COALESCE(decimal_sum(debit_base), '0') as d,
+                          COALESCE(decimal_sum(credit_base), '0') as c
                    FROM gl_entry WHERE account_id = ? AND posting_date < ?
                    AND is_cancelled = 0""" + proj_clause,
                 (aid, from_date) + proj_params,
@@ -191,8 +204,8 @@ def trial_balance(conn, args):
         # Period movement
         if from_date:
             period = conn.execute(
-                """SELECT COALESCE(decimal_sum(debit), '0') as d,
-                          COALESCE(decimal_sum(credit), '0') as c
+                """SELECT COALESCE(decimal_sum(debit_base), '0') as d,
+                          COALESCE(decimal_sum(credit_base), '0') as c
                    FROM gl_entry WHERE account_id = ?
                    AND posting_date >= ? AND posting_date <= ?
                    AND is_cancelled = 0""" + proj_clause,
@@ -200,8 +213,8 @@ def trial_balance(conn, args):
             ).fetchone()
         else:
             period = conn.execute(
-                """SELECT COALESCE(decimal_sum(debit), '0') as d,
-                          COALESCE(decimal_sum(credit), '0') as c
+                """SELECT COALESCE(decimal_sum(debit_base), '0') as d,
+                          COALESCE(decimal_sum(credit_base), '0') as c
                    FROM gl_entry WHERE account_id = ?
                    AND posting_date <= ? AND is_cancelled = 0""" + proj_clause,
                 (aid, to_date) + proj_params,
@@ -235,6 +248,7 @@ def trial_balance(conn, args):
         })
 
     ok({
+        "currency": _company_currency(conn, company_id),
         "as_of_date": to_date,
         "total_debit": _s(total_debit),
         "total_credit": _s(total_credit),
@@ -266,8 +280,8 @@ def _grouped_pl(conn, company_id, key, from_date, to_date, dim_clause, dim_param
     # decimal_sum returns TEXT on both backends; keep the exact subtraction in Python.
     sql = (
         "SELECT " + bucket_expr + " AS dim_value, a.root_type AS root_type, "
-        "COALESCE(decimal_sum(g.debit), '0') AS total_debit, "
-        "COALESCE(decimal_sum(g.credit), '0') AS total_credit "
+        "COALESCE(decimal_sum(g.debit_base), '0') AS total_debit, "
+        "COALESCE(decimal_sum(g.credit_base), '0') AS total_credit "
         "FROM account a "
         "LEFT JOIN gl_entry g ON g.account_id = a.id "
         "  AND g.posting_date >= ? AND g.posting_date <= ? "
@@ -374,8 +388,8 @@ def profit_and_loss(conn, args):
     # in Python, so there is no HAVING for PG to reject.
     income_rows = conn.execute(
         f"""SELECT a.id, a.name, a.account_number,
-                  COALESCE(decimal_sum(g.credit), '0') as total_credit,
-                  COALESCE(decimal_sum(g.debit), '0') as total_debit
+                  COALESCE(decimal_sum(g.credit_base), '0') as total_credit,
+                  COALESCE(decimal_sum(g.debit_base), '0') as total_debit
            FROM account a
            LEFT JOIN gl_entry g ON g.account_id = a.id
                AND g.posting_date >= ? AND g.posting_date <= ?
@@ -389,8 +403,8 @@ def profit_and_loss(conn, args):
     # Raw SQL: too complex for PyPika, readability preserved
     expense_rows = conn.execute(
         f"""SELECT a.id, a.name, a.account_number,
-                  COALESCE(decimal_sum(g.debit), '0') as total_debit,
-                  COALESCE(decimal_sum(g.credit), '0') as total_credit
+                  COALESCE(decimal_sum(g.debit_base), '0') as total_debit,
+                  COALESCE(decimal_sum(g.credit_base), '0') as total_credit
            FROM account a
            LEFT JOIN gl_entry g ON g.account_id = a.id
                AND g.posting_date >= ? AND g.posting_date <= ?
@@ -422,6 +436,7 @@ def profit_and_loss(conn, args):
     net_income = income_total - expense_total
 
     ok({
+        "currency": _company_currency(conn, company_id),
         "period": f"{args.from_date} to {args.to_date}",
         "income": income,
         "income_total": _s(income_total),
@@ -470,8 +485,8 @@ def balance_sheet(conn, args):
         # database-side zero-row filter is needed.
         rows = conn.execute(
             """SELECT a.id, a.name, a.account_number,
-                      COALESCE(decimal_sum(g.debit), '0') as total_debit,
-                      COALESCE(decimal_sum(g.credit), '0') as total_credit
+                      COALESCE(decimal_sum(g.debit_base), '0') as total_debit,
+                      COALESCE(decimal_sum(g.credit_base), '0') as total_credit
                FROM account a
                LEFT JOIN gl_entry g ON g.account_id = a.id
                    AND g.posting_date <= ? AND g.is_cancelled = 0""" + proj_join_clause + """
@@ -527,8 +542,8 @@ def balance_sheet(conn, args):
             Q.from_(g_t)
             .join(a_t).on(a_t.id == g_t.account_id)
             .select(
-                fn.Coalesce(DecimalSum(g_t.credit), "0").as_("total_credit"),
-                fn.Coalesce(DecimalSum(g_t.debit), "0").as_("total_debit"),
+                fn.Coalesce(DecimalSum(g_t.credit_base), "0").as_("total_credit"),
+                fn.Coalesce(DecimalSum(g_t.debit_base), "0").as_("total_debit"),
             )
             .where(a_t.company_id == P())
             .where(a_t.root_type == "income")
@@ -544,8 +559,8 @@ def balance_sheet(conn, args):
             Q.from_(g_t)
             .join(a_t).on(a_t.id == g_t.account_id)
             .select(
-                fn.Coalesce(DecimalSum(g_t.debit), "0").as_("total_debit"),
-                fn.Coalesce(DecimalSum(g_t.credit), "0").as_("total_credit"),
+                fn.Coalesce(DecimalSum(g_t.debit_base), "0").as_("total_debit"),
+                fn.Coalesce(DecimalSum(g_t.credit_base), "0").as_("total_credit"),
             )
             .where(a_t.company_id == P())
             .where(a_t.root_type == "expense")
@@ -564,6 +579,7 @@ def balance_sheet(conn, args):
     total_equity = total_equity_base + net_income_ytd
 
     ok({
+        "currency": _company_currency(conn, company_id),
         "as_of_date": args.as_of_date,
         "assets": assets,
         "total_assets": _s(total_assets),
@@ -595,8 +611,8 @@ def cash_flow(conn, args):
     # Raw SQL: too complex for PyPika, readability preserved
     # (JOIN + decimal_sum arithmetic in SELECT with IN clause on account_type)
     opening = conn.execute(
-        """SELECT COALESCE(decimal_sum(g.debit), '0') as total_debit,
-                  COALESCE(decimal_sum(g.credit), '0') as total_credit
+        """SELECT COALESCE(decimal_sum(g.debit_base), '0') as total_debit,
+                  COALESCE(decimal_sum(g.credit_base), '0') as total_credit
            FROM gl_entry g JOIN account a ON a.id = g.account_id
            WHERE a.company_id = ? AND a.account_type IN ('bank','cash')
            AND g.posting_date < ? AND g.is_cancelled = 0""" + _dim_clause,
@@ -606,8 +622,8 @@ def cash_flow(conn, args):
 
     # Raw SQL: too complex for PyPika, readability preserved
     closing = conn.execute(
-        """SELECT COALESCE(decimal_sum(g.debit), '0') as total_debit,
-                  COALESCE(decimal_sum(g.credit), '0') as total_credit
+        """SELECT COALESCE(decimal_sum(g.debit_base), '0') as total_debit,
+                  COALESCE(decimal_sum(g.credit_base), '0') as total_credit
            FROM gl_entry g JOIN account a ON a.id = g.account_id
            WHERE a.company_id = ? AND a.account_type IN ('bank','cash')
            AND g.posting_date <= ? AND g.is_cancelled = 0""" + _dim_clause,
@@ -629,16 +645,16 @@ def cash_flow(conn, args):
     # CAST(... AS NUMERIC) because PG disallows a SELECT-list alias there.
     movements = conn.execute(
         """SELECT a.id, a.name, a.root_type, a.account_type,
-                  COALESCE(decimal_sum(g.debit), '0') as d,
-                  COALESCE(decimal_sum(g.credit), '0') as c
+                  COALESCE(decimal_sum(g.debit_base), '0') as d,
+                  COALESCE(decimal_sum(g.credit_base), '0') as c
            FROM gl_entry g JOIN account a ON a.id = g.account_id
            WHERE a.company_id = ?
            AND g.posting_date >= ? AND g.posting_date <= ?
            AND g.is_cancelled = 0
            AND (a.account_type IS NULL OR a.account_type NOT IN ('bank','cash'))""" + _dim_clause + """
            GROUP BY a.id
-           HAVING CAST(COALESCE(decimal_sum(g.debit), '0') AS NUMERIC) != 0
-               OR CAST(COALESCE(decimal_sum(g.credit), '0') AS NUMERIC) != 0
+           HAVING CAST(COALESCE(decimal_sum(g.debit_base), '0') AS NUMERIC) != 0
+               OR CAST(COALESCE(decimal_sum(g.credit_base), '0') AS NUMERIC) != 0
            ORDER BY a.root_type, a.name""",
         (company_id, args.from_date, args.to_date) + _dim_params,
     ).fetchall()
@@ -694,6 +710,7 @@ def cash_flow(conn, args):
             })
 
     ok({
+        "currency": _company_currency(conn, company_id),
         "operating": _s(operating),
         "investing": _s(investing),
         "financing": _s(financing),
@@ -733,8 +750,8 @@ def general_ledger(conn, args):
         Q.from_(gl_t)
         .join(acct_t).on(acct_t.id == gl_t.account_id)
         .select(
-            fn.Coalesce(DecimalSum(gl_t.debit), "0").as_("total_debit"),
-            fn.Coalesce(DecimalSum(gl_t.credit), "0").as_("total_credit"),
+            fn.Coalesce(DecimalSum(gl_t.debit_base), "0").as_("total_debit"),
+            fn.Coalesce(DecimalSum(gl_t.credit_base), "0").as_("total_credit"),
         )
         .where(gl_t.posting_date < P())
         .where(gl_t.is_cancelled == 0)
@@ -801,15 +818,21 @@ def general_ledger(conn, args):
     for e in entries:
         d = _d(e["debit"])
         c = _d(e["credit"])
-        total_debit += d
-        total_credit += c
-        running_balance += (d - c)
+        db = _d(e["debit_base"])
+        cb = _d(e["credit_base"])
+        total_debit += db
+        total_credit += cb
+        running_balance += (db - cb)
 
         result.append({
             "posting_date": e["posting_date"],
             "account_name": e["account_name"],
+            "currency": e["currency"],
+            "exchange_rate": e["exchange_rate"],
             "debit": _s(d),
             "credit": _s(c),
+            "debit_base": _s(db),
+            "credit_base": _s(cb),
             "balance": _s(running_balance),
             "voucher_type": e["voucher_type"],
             "voucher_id": e["voucher_id"],
@@ -819,6 +842,7 @@ def general_ledger(conn, args):
         })
 
     ok({
+        "currency": _company_currency(conn, company_id),
         "entries": result,
         "opening_balance": _s(opening_balance),
         "total_debit": _s(total_debit),
@@ -1061,8 +1085,8 @@ def _budget_actual_amounts(conn, fy, budget_row):
     actual_q = (
         Q.from_(gl_t)
         .select(
-            fn.Coalesce(DecimalSum(gl_t.debit), "0").as_("total_debit"),
-            fn.Coalesce(DecimalSum(gl_t.credit), "0").as_("total_credit"),
+            fn.Coalesce(DecimalSum(gl_t.debit_base), "0").as_("total_debit"),
+            fn.Coalesce(DecimalSum(gl_t.credit_base), "0").as_("total_credit"),
         )
         .where(gl_t.is_cancelled == 0)
         .where(gl_t.posting_date >= P())
@@ -1279,7 +1303,7 @@ def budget_vs_actual(conn, args):
             "action_if_exceeded": b["action_if_exceeded"],
         })
 
-    ok({"items": items})
+    ok({"currency": _company_currency(conn, company_id), "items": items})
 
 
 # ---------------------------------------------------------------------------
@@ -1372,8 +1396,8 @@ def party_ledger(conn, args):
         opening_q = (
             Q.from_(gl_t)
             .select(
-                fn.Coalesce(DecimalSum(gl_t.debit), "0").as_("total_debit"),
-                fn.Coalesce(DecimalSum(gl_t.credit), "0").as_("total_credit"),
+                fn.Coalesce(DecimalSum(gl_t.debit_base), "0").as_("total_debit"),
+                fn.Coalesce(DecimalSum(gl_t.credit_base), "0").as_("total_credit"),
             )
             .where(gl_t.party_type == P())
             .where(gl_t.party_id == P())
@@ -1388,8 +1412,8 @@ def party_ledger(conn, args):
         opening_q = (
             Q.from_(gl_t)
             .select(
-                fn.Coalesce(DecimalSum(gl_t.debit), "0").as_("total_debit"),
-                fn.Coalesce(DecimalSum(gl_t.credit), "0").as_("total_credit"),
+                fn.Coalesce(DecimalSum(gl_t.debit_base), "0").as_("total_debit"),
+                fn.Coalesce(DecimalSum(gl_t.credit_base), "0").as_("total_credit"),
             )
             .where(gl_t.party_type == P())
             .where(gl_t.party_id == P())
@@ -1404,7 +1428,8 @@ def party_ledger(conn, args):
     # Period entries
     entries_q = (
         Q.from_(gl_t)
-        .select(gl_t.posting_date, gl_t.voucher_type, gl_t.voucher_id, gl_t.debit, gl_t.credit)
+        .select(gl_t.posting_date, gl_t.voucher_type, gl_t.voucher_id, gl_t.debit, gl_t.credit,
+                gl_t.currency, gl_t.exchange_rate, gl_t.debit_base, gl_t.credit_base)
         .where(gl_t.party_type == P())
         .where(gl_t.party_id == P())
         .where(gl_t.is_cancelled == 0)
@@ -1429,17 +1454,24 @@ def party_ledger(conn, args):
     for e in entries:
         d = _d(e["debit"])
         c = _d(e["credit"])
-        running += (d - c)
+        db = _d(e["debit_base"])
+        cb = _d(e["credit_base"])
+        running += (db - cb)
         result.append({
             "posting_date": e["posting_date"],
             "voucher_type": e["voucher_type"],
             "voucher_id": e["voucher_id"],
+            "currency": e["currency"],
+            "exchange_rate": e["exchange_rate"],
             "debit": _s(d),
             "credit": _s(c),
+            "debit_base": _s(db),
+            "credit_base": _s(cb),
             "balance": _s(running),
         })
 
     ok({
+        "currency": _company_currency(conn, scope_company_id),
         "party_name": party_name,
         "opening_balance": _s(opening_balance),
         "entries": result,
@@ -1465,8 +1497,8 @@ def tax_summary(conn, args):
     # (LEFT JOIN with date range in ON clause, decimal_sum aggregates aliased in SELECT)
     tax_accounts = conn.execute(
         """SELECT a.id, a.name, a.account_type,
-                  COALESCE(decimal_sum(g.credit), '0') as collected,
-                  COALESCE(decimal_sum(g.debit), '0') as paid
+                  COALESCE(decimal_sum(g.credit_base), '0') as collected,
+                  COALESCE(decimal_sum(g.debit_base), '0') as paid
            FROM account a
            LEFT JOIN gl_entry g ON g.account_id = a.id
                AND g.posting_date >= ? AND g.posting_date <= ?
@@ -1498,6 +1530,7 @@ def tax_summary(conn, args):
         })
 
     ok({
+        "currency": _company_currency(conn, company_id),
         "collected": _s(total_collected),
         "paid": _s(total_paid),
         "net_liability": _s(total_collected - total_paid),
@@ -1593,8 +1626,8 @@ def gl_summary(conn, args):
         .select(
             gl_t.voucher_type,
             fn.Count("*").as_("cnt"),
-            fn.Coalesce(DecimalSum(gl_t.debit), "0").as_("total_debit"),
-            fn.Coalesce(DecimalSum(gl_t.credit), "0").as_("total_credit"),
+            fn.Coalesce(DecimalSum(gl_t.debit_base), "0").as_("total_debit"),
+            fn.Coalesce(DecimalSum(gl_t.credit_base), "0").as_("total_credit"),
         )
         .where(acct_t.company_id == P())
         .where(gl_t.posting_date >= P())
@@ -1607,6 +1640,7 @@ def gl_summary(conn, args):
     rows = conn.execute(sql, (company_id, args.from_date, args.to_date)).fetchall()
 
     ok({
+        "currency": _company_currency(conn, company_id),
         "by_voucher_type": [
             {"voucher_type": r["voucher_type"],
              "count": r["cnt"],
@@ -1659,8 +1693,8 @@ def comparative_pl(conn, args):
         for acct in accounts:
             if acct["root_type"] == "income":
                 row = conn.execute(
-                    """SELECT COALESCE(decimal_sum(credit), '0') as total_credit,
-                              COALESCE(decimal_sum(debit), '0') as total_debit
+                    """SELECT COALESCE(decimal_sum(credit_base), '0') as total_credit,
+                              COALESCE(decimal_sum(debit_base), '0') as total_debit
                        FROM gl_entry WHERE account_id = ?
                        AND posting_date >= ? AND posting_date <= ?
                        AND is_cancelled = 0 AND voucher_type <> ?""",
@@ -1670,8 +1704,8 @@ def comparative_pl(conn, args):
                 p_income += amt
             else:
                 row = conn.execute(
-                    """SELECT COALESCE(decimal_sum(debit), '0') as total_debit,
-                              COALESCE(decimal_sum(credit), '0') as total_credit
+                    """SELECT COALESCE(decimal_sum(debit_base), '0') as total_debit,
+                              COALESCE(decimal_sum(credit_base), '0') as total_credit
                        FROM gl_entry WHERE account_id = ?
                        AND posting_date >= ? AND posting_date <= ?
                        AND is_cancelled = 0 AND voucher_type <> ?""",
@@ -1699,7 +1733,7 @@ def comparative_pl(conn, args):
             "net": _s(p_income - p_expense),
         })
 
-    ok({"accounts": result_accounts, "totals": totals})
+    ok({"currency": _company_currency(conn, company_id), "accounts": result_accounts, "totals": totals})
 
 
 # ---------------------------------------------------------------------------
@@ -2265,8 +2299,8 @@ def continuous_close_readiness(conn, args):
         .select(
             gl_t.voucher_type,
             gl_t.voucher_id,
-            fn.Coalesce(DecimalSum(gl_t.debit), "0").as_("total_debit"),
-            fn.Coalesce(DecimalSum(gl_t.credit), "0").as_("total_credit"),
+            fn.Coalesce(DecimalSum(gl_t.debit_base), "0").as_("total_debit"),
+            fn.Coalesce(DecimalSum(gl_t.credit_base), "0").as_("total_credit"),
         )
         .where(acct_t.company_id == P())
         .where(gl_t.is_cancelled == 0)
@@ -2474,8 +2508,8 @@ def multi_dim_trial_balance(conn, args):
     group_sql = ", ".join(group_exprs)
     sql = (
         "SELECT " + ", ".join(select_cols) + ", "
-        "COALESCE(decimal_sum(g.debit), '0') AS total_debit, "
-        "COALESCE(decimal_sum(g.credit), '0') AS total_credit "
+        "COALESCE(decimal_sum(g.debit_base), '0') AS total_debit, "
+        "COALESCE(decimal_sum(g.credit_base), '0') AS total_credit "
         "FROM gl_entry g JOIN account a ON a.id = g.account_id "
         "WHERE " + where + " "
         "GROUP BY " + group_sql + " "
@@ -2498,6 +2532,7 @@ def multi_dim_trial_balance(conn, args):
         groups.append(group)
 
     ok({
+        "currency": _company_currency(conn, company_id),
         "group_by": group_by,
         "as_of_date": args.to_date,
         "groups": groups,
@@ -2539,8 +2574,8 @@ def dimension_balance_report(conn, args):
     # Concatenated (not f-string) so identifier interpolation is explicit/bound-safe.
     sql = (
         "SELECT " + frag + " AS dim_value, "
-        "COALESCE(decimal_sum(g.debit), '0') AS total_debit, "
-        "COALESCE(decimal_sum(g.credit), '0') AS total_credit "
+        "COALESCE(decimal_sum(g.debit_base), '0') AS total_debit, "
+        "COALESCE(decimal_sum(g.credit_base), '0') AS total_credit "
         "FROM gl_entry g JOIN account a ON a.id = g.account_id "
         "WHERE " + where + " AND " + frag + " IS NOT NULL "
         "GROUP BY " + frag + " ORDER BY dim_value"
@@ -2563,6 +2598,7 @@ def dimension_balance_report(conn, args):
         })
 
     ok({
+        "currency": _company_currency(conn, company_id),
         "dimension": key,
         "as_of_date": args.to_date,
         "values": out,

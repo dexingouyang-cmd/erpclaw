@@ -134,9 +134,13 @@ def _seed_employee(conn, company_id, name):
 
 def _seed_gl(conn, account_id, party_type, party_id, posting_date,
              debit, credit, voucher_id, cancelled=0):
+    # A-3.3 基准列语义（D-65-2）：夹具直接插 gl_entry 行时，基准列与
+    # 原币列填相同值（单币种夹具，汇率为 1），否则 P-02 改读基准列后
+    # 报表求和为 0。
     _insert(conn, "gl_entry", id=_uuid(), posting_date=posting_date,
             account_id=account_id, party_type=party_type, party_id=party_id,
-            debit=debit, credit=credit, voucher_type="sales_invoice",
+            debit=debit, credit=credit, debit_base=debit,
+            credit_base=credit, voucher_type="sales_invoice",
             voucher_id=voucher_id, is_cancelled=cancelled)
 
 
