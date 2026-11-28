@@ -6,6 +6,8 @@ Manages companies, currencies, payment terms, UoMs, seed data, and backups.
 
 Usage: python3 db_query.py --action <action-name> [--flags ...]
 Output: JSON to stdout, exit 0 on success, exit 1 on error.
+
+Modified 2026-11-29 (X-01c): added access-require-provider marker action.
 """
 import argparse
 import glob as glob_mod
@@ -3524,6 +3526,39 @@ def get_authorization(conn, args):
     ok(result)
 
 
+def access_require_provider(conn, args):
+    """Manage the erpclaw_access_policy marker (X-01c, .62 step 4).
+
+    --on requires a provider (provider_required=1, provider
+    'erpclaw-localization-common'); --status reports the current marker
+    (no row reads as provider_required=0). --off is not implemented in
+    this step (Setup batch). This action itself has no guard.
+    """
+    if getattr(args, "on", False):
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn.execute(
+            "INSERT OR REPLACE INTO erpclaw_access_policy "
+            "(id, provider_required, provider_name, updated_at) "
+            "VALUES ('default', 1, 'erpclaw-localization-common', ?)",
+            (now,))
+        conn.commit()
+        ok({"provider_required": 1,
+            "provider_name": "erpclaw-localization-common",
+            "updated_at": now})
+    elif getattr(args, "status", False):
+        row = conn.execute(
+            "SELECT provider_required, provider_name, updated_at "
+            "FROM erpclaw_access_policy WHERE id = 'default'").fetchone()
+        if row is None:
+            ok({"provider_required": 0, "provider_name": None,
+                "updated_at": None})
+        else:
+            ok({"provider_required": int(row[0]), "provider_name": row[1],
+                "updated_at": row[2]})
+    else:
+        err("access-require-provider requires --on or --status")
+
+
 ACTIONS = {
     "initialize-database": initialize_database,
     "migrate": migrate_action,
@@ -3593,6 +3628,7 @@ ACTIONS = {
     "unlink-telegram-user": unlink_telegram_user,
     "check-telegram-permission": check_telegram_permission,
     "onboarding-step": onboarding_step,
+    "access-require-provider": access_require_provider,
     "issue-authorization": issue_authorization,
     "revoke-authorization": revoke_authorization,
     "get-authorization": get_authorization,
@@ -3768,6 +3804,12 @@ def main():
     parser.add_argument("--call-id", default=None)
     parser.add_argument("--lifetime-ms", type=int, default=None)
     parser.add_argument("--envelope-id", default=None)
+
+    # access-require-provider flags (X-01c marker management)
+    parser.add_argument("--on", action="store_true", default=False,
+                        help="access-require-provider: require a provider")
+    parser.add_argument("--status", action="store_true", default=False,
+                        help="access-require-provider: report the current marker")
 
     args, unknown = parser.parse_known_args()
     check_unknown_args(parser, unknown)

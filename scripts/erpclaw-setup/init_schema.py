@@ -14,6 +14,8 @@ Tables are grouped by owning skill. Every table uses:
 Usage:
     python init_db.py [--db-path PATH]
     Default path: ~/.openclaw/erpclaw/data.sqlite
+
+Modified 2026-11-29 (X-01c): added erpclaw_access_policy marker table.
 """
 
 import os
@@ -4216,6 +4218,13 @@ CREATE TABLE IF NOT EXISTS erpclaw_module_action (
 
 CREATE INDEX IF NOT EXISTS idx_erpclaw_module_action_action ON erpclaw_module_action(action_name);
 CREATE INDEX IF NOT EXISTS idx_erpclaw_module_action_module ON erpclaw_module_action(module_name);
+
+CREATE TABLE IF NOT EXISTS erpclaw_access_policy (
+    id              TEXT PRIMARY KEY,
+    provider_required INTEGER NOT NULL DEFAULT 0,
+    provider_name   TEXT,
+    updated_at      TEXT
+);
 """
 
 
