@@ -10,6 +10,9 @@ Key functions:
 - get_account_balance(): Query balance for an account
 
 NEVER commit inside these functions — the caller owns the transaction.
+
+Modified 2026-11-28 (P-05): get_account_balance takes a basis
+parameter ("original" default / "base").
 """
 import hashlib
 import json
@@ -836,6 +839,7 @@ def get_account_balance(
     conn: sqlite3.Connection,
     account_id: str,
     as_of_date: Optional[str] = None,
+    basis: str = "original",
 ) -> dict:
     """Get the balance of an account.
 
@@ -843,17 +847,26 @@ def get_account_balance(
         conn: SQLite connection.
         account_id: The account to query.
         as_of_date: Optional cutoff date (inclusive). None = all time.
+        basis: "original" (default, historical behaviour: sums the
+            original-currency debit/credit columns) or "base" (sums
+            debit_base/credit_base, i.e. company base currency). Callers
+            that need base-currency balances must pass basis="base"
+            explicitly; the default preserves existing semantics.
 
     Returns:
         {"debit_total": str, "credit_total": str, "balance": str}
         Balance = debit_total - credit_total (positive = debit balance).
     """
+    if basis not in ("original", "base"):
+        raise ValueError(f"basis must be 'original' or 'base', got {basis!r}")
+    _dcol = "debit_base" if basis == "base" else "debit"
+    _ccol = "credit_base" if basis == "base" else "credit"
     if as_of_date:
         row = conn.execute(
-            """
+            f"""
             SELECT
-                COALESCE(decimal_sum(debit), '0') as debit_total,
-                COALESCE(decimal_sum(credit), '0') as credit_total
+                COALESCE(decimal_sum({_dcol}), '0') as debit_total,
+                COALESCE(decimal_sum({_ccol}), '0') as credit_total
             FROM gl_entry
             WHERE account_id = ? AND is_cancelled = 0 AND posting_date <= ?
             """,
@@ -861,10 +874,10 @@ def get_account_balance(
         ).fetchone()
     else:
         row = conn.execute(
-            """
+            f"""
             SELECT
-                COALESCE(decimal_sum(debit), '0') as debit_total,
-                COALESCE(decimal_sum(credit), '0') as credit_total
+                COALESCE(decimal_sum({_dcol}), '0') as debit_total,
+                COALESCE(decimal_sum({_ccol}), '0') as credit_total
             FROM gl_entry
             WHERE account_id = ? AND is_cancelled = 0
             """,
