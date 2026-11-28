@@ -237,17 +237,13 @@ def validate_gl_entries(
             )
 
         # Step 4: Frozen Account Check
+        # The self-reported context_role exemption is removed: a frozen
+        # account rejects unconditionally; context_role is ignored.
         if account.get("is_frozen", 0):
-            company = conn.execute(
-                "SELECT role_allowed_for_frozen_entries FROM company WHERE id = ?",
-                (company_id,),
-            ).fetchone()
-            allowed_role = company["role_allowed_for_frozen_entries"] if company else None
-            if not context_role or context_role != allowed_role:
-                raise ValueError(
-                    f"GL Validation Step 4 Failed: Account '{account['name']}' is frozen. "
-                    f"Role '{allowed_role}' required to post to frozen accounts"
-                )
+            raise ValueError(
+                f"GL Validation Step 4 Failed: Account '{account['name']}' is frozen. "
+                f"Posting to frozen accounts is not permitted"
+            )
 
         # Step 5: Party Mandatory for AR/AP
         acct_type = account.get("account_type", "")
@@ -322,22 +318,18 @@ def validate_gl_entries(
             f"posting date {posting_date}"
         )
 
-    # Step 10: Freezing Date Check
-    company_row = conn.execute(
-        "SELECT accounts_frozen_till_date, role_allowed_for_frozen_entries "
-        "FROM company WHERE id = ?",
-        (company_id,),
-    ).fetchone()
-    if company_row and company_row["accounts_frozen_till_date"]:
-        freeze_date = company_row["accounts_frozen_till_date"]
-        if posting_date <= freeze_date:
-            allowed_role = company_row["role_allowed_for_frozen_entries"]
-            if not context_role or context_role != allowed_role:
-                raise ValueError(
-                    f"GL Validation Step 10 Failed: Accounts are frozen till {freeze_date}. "
-                    f"Posting date {posting_date} is within the frozen period. "
-                    f"Role '{allowed_role}' required"
-                )
+    # Step 10: Freezing Date Check — RETIRED.
+    # The legacy company.accounts_frozen_till_date no longer decides
+    # company-level freeze allowance, and the self-reported context_role
+    # exemption is removed. Company-level period/freeze control is
+    # Step 10b below, with the period provider as the sole authority.
+    # The legacy field remains only as a migration source / read-only
+    # compatibility field.
+    _ = context_role  # accepted for signature compatibility, ignored
+
+    # Step 10b: Accounting Period Guard
+    from erpclaw_lib import period as _period
+    _period.assert_period_open(conn, company_id, posting_date)
 
     # Step 11: Zero-Amount Filtering
     # Zero-amount line items are legitimate (e.g., warranty invoices with $0
@@ -845,6 +837,19 @@ def reverse_gl_entries(
         raise ValueError(
             f"No active GL entries found for voucher ({voucher_type}, {voucher_id})"
         )
+
+    # A reversal posting date must land in an open period (same Step 10b
+    # guard as new postings, same connection/transaction). gl_entry carries
+    # no company_id; derive it from the account.
+    _acct = conn.execute(
+        "SELECT company_id FROM account WHERE id = ?",
+        (originals[0]["account_id"],)).fetchone()
+    if _acct is None:
+        raise ValueError(
+            "GL Validation Step 10b Failed: cannot resolve company for "
+            "reversal period guard (fail-closed)")
+    from erpclaw_lib import period as _period
+    _period.assert_period_open(conn, _acct["company_id"], posting_date)
 
     reversal_ids = []
 

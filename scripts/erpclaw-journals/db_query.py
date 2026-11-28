@@ -972,6 +972,30 @@ def submit_journal_entry(conn, args):
 # ---------------------------------------------------------------------------
 
 
+def _resolve_reversal_date(conn, company_id, original_date, requested):
+    """Resolve the GL reversal posting date (BR-JR-03/04).
+
+    A requested date wins (the period guard still validates it inside
+    reverse_gl_entries); it must not be earlier than the original posting
+    date. Otherwise the earliest postable date in an OPEN/REOPENED period
+    at or after the original date is used. No postable date -> refuse,
+    never guess.
+    """
+    if requested:
+        if requested < original_date:
+            err(f"Reversal date {requested} is earlier than the original "
+                f"posting date {original_date} (BR-JR-04)")
+        return requested
+    from erpclaw_lib import period as _period
+    try:
+        return _period.next_postable_date(conn, company_id, original_date)
+    except _period.NoPostableDate:
+        err("No postable reversal date: no OPEN/REOPENED period after the "
+            "frozen line (BR-JR-03)")
+    except Exception:  # tables absent: the period guard will decide
+        return original_date
+
+
 def cancel_journal_entry(conn, args):
     """Cancel a submitted JE: reverse GL entries, update status."""
     je_id = args.journal_entry_id
@@ -995,12 +1019,15 @@ def cancel_journal_entry(conn, args):
             err(f"Cannot cancel: journal entry is '{je['status']}' (must be 'submitted')")
 
         # Single transaction: reverse GL entries + update status
+        reversal_date = _resolve_reversal_date(
+            conn, je["company_id"], je["posting_date"],
+            getattr(args, "posting_date", None))
         try:
             reversal_ids = reverse_gl_entries(
                 conn,
                 voucher_type="journal_entry",
                 voucher_id=je_id,
-                posting_date=je["posting_date"],
+                posting_date=reversal_date,
             )
         except ValueError as e:
             sys.stderr.write(f"[erpclaw-journals] {e}\n")
@@ -1024,8 +1051,17 @@ def cancel_journal_entry(conn, args):
             _fresh = row_to_dict(_fr_row)
             err(f"Cannot cancel: journal entry is '{_fresh['status']}' (must be 'submitted')")
 
+        from datetime import datetime as _dt, timezone as _tz
+        _audit_new = {"reversed_gl_entries": len(reversal_ids),
+                      "original_posting_date": je["posting_date"],
+                      "reversal_posting_date": reversal_date,
+                      "cancellation_timestamp": _dt.now(_tz.utc).isoformat(),
+                      "original_voucher_id": je_id,
+                      "reversal_voucher_id": je_id}
+        if getattr(args, "reason", None):
+            _audit_new["cancellation_reason"] = args.reason
         audit(conn, "erpclaw-journals", "cancel-journal-entry", "journal_entry", je_id,
-               new_values={"reversed_gl_entries": len(reversal_ids)})
+               new_values=_audit_new)
         conn.commit()
     except SystemExit:
         conn.rollback()
@@ -1099,12 +1135,15 @@ def amend_journal_entry(conn, args):
             err(f"Cannot amend: journal entry is '{je['status']}' (must be 'submitted')")
 
         # Cancel the old JE (reverse GL entries)
+        reversal_date = _resolve_reversal_date(
+            conn, je["company_id"], je["posting_date"],
+            getattr(args, "posting_date", None))
         try:
             reverse_gl_entries(
                 conn,
                 voucher_type="journal_entry",
                 voucher_id=je_id,
-                posting_date=je["posting_date"],
+                posting_date=reversal_date,
             )
         except ValueError as e:
             sys.stderr.write(f"[erpclaw-journals] {e}\n")

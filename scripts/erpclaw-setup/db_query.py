@@ -337,7 +337,7 @@ def update_company(conn, args):
         "default_bank_account_id", "default_cash_account_id",
         "round_off_account_id", "exchange_gain_loss_account_id",
         "perpetual_inventory", "enable_negative_stock",
-        "accounts_frozen_till_date", "role_allowed_for_frozen_entries",
+        "accounts_frozen_till_date",
         "fiscal_year_start_month",
     ]
 
@@ -346,6 +346,14 @@ def update_company(conn, args):
         val = getattr(args, field.replace("-", "_"), None)
         if val is not None:
             updates[field] = val
+
+    if "accounts_frozen_till_date" in updates:
+        # A direct freeze-line write is refused while the period provider
+        # owns it; fail-closed on any provider/marker uncertainty.
+        from erpclaw_lib import period as _period
+        if _period.period_provider_present(conn):
+            err("accounts_frozen_till_date is managed by the localization "
+                "module (冻结线由本地化模块管理，请用 period-freeze)")
 
     if not updates:
         err("No fields to update. Use --field-name value flags.")
