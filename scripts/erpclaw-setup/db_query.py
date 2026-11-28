@@ -93,6 +93,39 @@ INDUSTRY_PROFILE_MAP = {
 # Company Management
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# P-06 read/write guard (A-4.3.10.3.67, written fresh from final behavior).
+# Thin wrapper over the core access interface (erpclaw_lib.access); no
+# provider registry here, no module loader, no legacy env var. With no
+# provider the core allows (upstream default); a registered provider
+# decides, and any denial or provider failure is a uniform deny.
+# ---------------------------------------------------------------------------
+
+
+def _g03a_guard_read(conn, company_id, permission="read"):
+    """Uniform deny: nonexistent and unauthorized look identical."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_company_access(conn, company_id, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Record not accessible")
+
+
+def _g03a_guard_system(conn, permission):
+    """Uniform deny for system-level actions."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_system_access(conn, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Record not accessible")
 def setup_company(conn, args):
     """Create a new company."""
     name = args.name
@@ -366,6 +399,7 @@ def get_company(conn, args):
     if not row:
         err("No company found",
              suggestion="Run 'tutorial' to create a demo company, or 'setup company' to create your own.")
+    _g03a_guard_read(conn, row["id"])
     ok({"company": row_to_dict(row)})
 
 
@@ -799,12 +833,14 @@ def get_audit_log(conn, args):
     company_id = getattr(args, "company_id", None)
     if not company_id:
         err("--company-id is required")
+    _g03a_guard_read(conn, company_id, "audit_read")
     entries = _audit_log_entries(conn, args, company_id=company_id)
     ok({"entries": entries})
 
 
 def get_system_audit_log(conn, args):
     """Return the global audit trail behind the all-company authority gate."""
+    _g03a_guard_system(conn, "system_audit_read")
     entries = _audit_log_entries(conn, args)
     ok({"entries": entries})
 
@@ -849,6 +885,7 @@ def _audit_checkpoint(conn, expected=None):
 
 def get_audit_checkpoint(conn, args):
     """Compare the complete audit content with a caller-retained checkpoint."""
+    _g03a_guard_system(conn, "system_audit_read")
     try:
         result = _audit_checkpoint(conn, getattr(args, "audit_checkpoint_sha256", None))
     except ValueError as exc:
@@ -1894,6 +1931,7 @@ def update_user(conn, args):
 
 def list_users(conn, args):
     """List all ERP users."""
+    _g03a_guard_system(conn, "system_identity_read")
     limit = args.limit or 50
     offset = args.offset or 0
     tu = Table("erp_user")
@@ -1910,6 +1948,7 @@ def list_users(conn, args):
 
 def get_user(conn, args):
     """Get details of a specific ERP user including roles."""
+    _g03a_guard_system(conn, "system_identity_read")
     user_id = getattr(args, "user_id", None)
     if not user_id:
         err("--user-id is required")
@@ -2299,6 +2338,7 @@ def list_company_memberships(conn, args):
     membership_table = Table("authority_membership")
     wanted_principal = getattr(args, "principal_id", None)
     wanted_company = getattr(args, "company_id", None)
+    _g03a_guard_read(conn, wanted_company, "audit_read")
     query = Q.from_(membership_table).select(
         membership_table.principal_id,
         membership_table.company_id,
@@ -2550,6 +2590,7 @@ def unlink_telegram_user(conn, args):
 
 def check_telegram_permission(conn, args):
     """Check if a Telegram user has permission for a specific skill action."""
+    _g03a_guard_system(conn, "system_identity_read")
     telegram_user_id = getattr(args, "telegram_user_id", None)
     skill = getattr(args, "skill", None)
     action_name = getattr(args, "check_action", None)
@@ -3006,6 +3047,7 @@ def set_credential_action(conn, args):
 
 def get_credential_action(conn, args):
     """Return whether a credential exists. Never returns the value itself."""
+    _g03a_guard_system(conn, "system_credential_read")
     from erpclaw_lib import credentials as creds
     integration = getattr(args, "integration", None)
     if not integration:
@@ -3020,6 +3062,7 @@ def get_credential_action(conn, args):
 
 def list_credentials_action(conn, args):
     """List integration names that have credentials stored. Never lists values."""
+    _g03a_guard_system(conn, "system_credential_read")
     from erpclaw_lib import credentials as creds
     ok({"integrations": creds.list_credentials()})
 
@@ -3510,6 +3553,7 @@ def revoke_authorization(conn, args):
 
 def get_authorization(conn, args):
     """Read one single-use authorization while the install is staged."""
+    _g03a_guard_system(conn, "system_identity_read")
     from erpclaw_lib import authority_gate as _gate
     from erpclaw_lib import authorization_issuance as _issuance
     if _authorization_phase(conn) == "ACTIVE":

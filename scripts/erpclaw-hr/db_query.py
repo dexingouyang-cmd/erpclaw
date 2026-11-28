@@ -95,6 +95,26 @@ _OPERATING_EXPENSE_ROOT_TYPE_PROBLEMS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# P-06 read/write guard (A-4.3.10.3.67, written fresh from final behavior).
+# Thin wrapper over the core access interface (erpclaw_lib.access); no
+# provider registry here, no module loader, no legacy env var. With no
+# provider the core allows (upstream default); a registered provider
+# decides, and any denial or provider failure is a uniform deny.
+# ---------------------------------------------------------------------------
+
+
+def _g03a_guard_read(conn, company_id, permission="read"):
+    """Uniform deny: nonexistent and unauthorized look identical."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_company_access(conn, company_id, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Record not accessible")
 def _operating_expense_problem(acct):
     if acct["is_group"]:
         return "is a group account"
@@ -379,6 +399,7 @@ def add_employee(conn, args):
 
     # Validate company
     _validate_company_exists(conn, args.company_id)
+    _g03a_guard_read(conn, args.company_id, "hr_write")
 
     # Validate gender if provided
     if args.gender and args.gender not in VALID_GENDERS:
@@ -550,6 +571,7 @@ def update_employee(conn, args):
 
     emp = _validate_employee_exists(conn, args.employee_id)
     old_values = row_to_dict(emp)
+    _g03a_guard_read(conn, emp["company_id"], "hr_write")
 
     # Build dynamic UPDATE fields
     updates = {}
@@ -780,6 +802,7 @@ def get_employee(conn, args):
         err(f"Employee {args.employee_id} not found")
 
     employee = row_to_dict(row)
+    _g03a_guard_read(conn, employee["company_id"])
 
     # T1: never return the raw/decrypted SSN; expose last-4 only.
     ssn_ct = employee.pop("ssn", None)
@@ -876,6 +899,9 @@ def list_employees(conn, args):
     Optional: --company-id, --department-id, --designation-id, --status,
               --employment-type, --search, --limit (20), --offset (0)
     """
+    company_id = resolve_scope_company(conn, getattr(args, "company_id", None), getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
+    args.company_id = company_id
     e = Table("employee").as_("e")
     d = Table("department").as_("d")
     des_t = Table("designation").as_("des")
@@ -968,6 +994,7 @@ def add_department(conn, args):
         err("--company-id is required")
 
     _validate_company_exists(conn, args.company_id)
+    _g03a_guard_read(conn, args.company_id, "hr_write")
 
     # Validate parent department if provided
     if args.parent_id:
@@ -1034,6 +1061,9 @@ def list_departments(conn, args):
     Optional: --company-id, --parent-id, --limit, --offset
     Returns: list of departments with parent name and cost center name.
     """
+    company_id = resolve_scope_company(conn, getattr(args, "company_id", None), getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
+    args.company_id = company_id
     d = Table("department").as_("d")
     p = Table("department").as_("p")
     c = Table("company").as_("c")
@@ -1326,6 +1356,7 @@ def add_leave_allocation(conn, args):
 
     # Validate references
     emp = _validate_employee_exists(conn, args.employee_id)
+    _g03a_guard_read(conn, emp["company_id"], "hr_write")
     lt = _validate_leave_type_exists(conn, args.leave_type_id)
 
     # Validate total leaves
@@ -1455,6 +1486,12 @@ def get_leave_balance(conn, args):
     """
     if not args.employee_id:
         err("--employee-id is required")
+    _emp_co = conn.execute(
+        "SELECT company_id FROM employee WHERE id = ?", (args.employee_id,)
+    ).fetchone()
+    if not _emp_co:
+        err("Record not accessible")
+    _g03a_guard_read(conn, _emp_co["company_id"])
 
     emp = _validate_employee_exists(conn, args.employee_id)
 
@@ -1535,6 +1572,7 @@ def add_leave_application(conn, args):
 
     # Validate references
     emp = _validate_employee_exists(conn, args.employee_id)
+    _g03a_guard_read(conn, emp["company_id"], "hr_write")
     lt = _validate_leave_type_exists(conn, args.leave_type_id)
 
     # Validate employee is active
@@ -1742,6 +1780,7 @@ def approve_leave(conn, args):
     applicant = conn.execute(
         Q.from_(applicant_t).select(applicant_t.company_id).where(applicant_t.id == P()).get_sql(),
         (app["employee_id"],)).fetchone()
+    _g03a_guard_read(conn, applicant["company_id"], "hr_write")
 
     total_days = to_decimal(app["total_days"])
     now = _now_iso()
@@ -1848,6 +1887,13 @@ def reject_leave(conn, args):
     app = conn.execute(q.get_sql(), (args.leave_application_id,)).fetchone()
     if not app:
         err(f"Leave application {args.leave_application_id} not found")
+    _emp_co = conn.execute(
+        "SELECT company_id FROM employee WHERE id = ?", (app["employee_id"],)
+    ).fetchone()
+    if not _emp_co:
+        err("Record not accessible")
+    _g03a_guard_read(conn, _emp_co["company_id"], "hr_write")
+
 
     if app["status"] != "draft":
         err(
@@ -1899,6 +1945,8 @@ def list_leave_applications(conn, args):
     Optional: --employee-id, --status, --from-date, --to-date,
               --leave-type-id, --limit (20), --offset (0)
     """
+    company_id = resolve_scope_company(conn, getattr(args, "company_id", None), getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     la = Table("leave_application").as_("la")
     e = Table("employee").as_("e")
     lt = Table("leave_type").as_("lt")
@@ -1909,6 +1957,9 @@ def list_leave_applications(conn, args):
 
     def _and(c, new):
         return new if c is None else c & new
+
+    crit = _and(crit, e.company_id == P())
+    params.append(company_id)
 
     if args.employee_id:
         crit = _and(crit, la.employee_id == P())
@@ -1992,6 +2043,7 @@ def mark_attendance(conn, args):
 
     # Validate employee
     emp = _validate_employee_exists(conn, args.employee_id)
+    _g03a_guard_read(conn, emp["company_id"], "hr_write")
 
     # Validate date format and no future dates
     try:
@@ -2100,6 +2152,23 @@ def bulk_mark_attendance(conn, args):
     source = args.source or "manual"
     if source not in VALID_ATTENDANCE_SOURCES:
         err(f"Invalid attendance source '{source}'. Valid: {VALID_ATTENDANCE_SOURCES}")
+    # Resolve every entry's company and guard each distinct company
+    # BEFORE any write; a missing employee fails closed and aborts the batch.
+    _bulk_companies = []
+    for entry in entries:
+        emp_id = entry.get("employee_id") if isinstance(entry, dict) else None
+        if not emp_id:
+            err("Record not accessible")
+        emp_t = Table("employee")
+        q = Q.from_(emp_t).select(emp_t.company_id).where(emp_t.id == P())
+        emp = conn.execute(q.get_sql(), (emp_id,)).fetchone()
+        if not emp:
+            err("Record not accessible")
+        if emp["company_id"] not in _bulk_companies:
+            _bulk_companies.append(emp["company_id"])
+    for _company_id in _bulk_companies:
+        _g03a_guard_read(conn, _company_id, "hr_write")
+
 
     created = 0
     skipped_duplicates = 0
@@ -2174,6 +2243,8 @@ def list_attendance(conn, args):
               --limit (20), --offset (0)
     Returns: list with employee name JOIN, attendance summary counts.
     """
+    company_id = resolve_scope_company(conn, getattr(args, "company_id", None), getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     a = Table("attendance").as_("a")
     e = Table("employee").as_("e")
 
@@ -2182,6 +2253,9 @@ def list_attendance(conn, args):
 
     def _and(c, new):
         return new if c is None else c & new
+
+    crit = _and(crit, e.company_id == P())
+    params.append(company_id)
 
     if args.employee_id:
         crit = _and(crit, a.employee_id == P())
@@ -2266,6 +2340,7 @@ def add_holiday_list(conn, args):
         err("--to-date is required")
 
     _validate_company_exists(conn, args.company_id)
+    _g03a_guard_read(conn, args.company_id, "hr_write")
 
     # Validate dates
     try:
@@ -2371,6 +2446,7 @@ def add_expense_claim(conn, args):
     # Validate references
     emp = _validate_employee_exists(conn, args.employee_id)
     _validate_company_exists(conn, args.company_id)
+    _g03a_guard_read(conn, args.company_id, "hr_write")
 
     # Validate date
     try:
@@ -2498,6 +2574,7 @@ def submit_expense_claim(conn, args):
     claim = conn.execute(q.get_sql(), (args.expense_claim_id,)).fetchone()
     if not claim:
         err(f"Expense claim {args.expense_claim_id} not found")
+    _g03a_guard_read(conn, claim["company_id"], "hr_write")
 
     if claim["status"] != "draft":
         err(
@@ -2893,6 +2970,7 @@ def reject_expense_claim(conn, args):
     claim = conn.execute(q.get_sql(), (args.expense_claim_id,)).fetchone()
     if not claim:
         err(f"Expense claim {args.expense_claim_id} not found")
+    _g03a_guard_read(conn, claim["company_id"], "hr_write")
 
     if claim["status"] != "submitted":
         err(
@@ -2969,6 +3047,7 @@ def update_expense_claim_status(conn, args):
     claim = conn.execute(q.get_sql(), (args.expense_claim_id,)).fetchone()
     if not claim:
         err(f"Expense claim {args.expense_claim_id} not found")
+    _g03a_guard_read(conn, claim["company_id"], "hr_write")
 
     old_status = claim["status"]
     allowed = _EXPENSE_STATUS_UPDATES.get(old_status, ())
@@ -3048,6 +3127,9 @@ def list_expense_claims(conn, args):
               --limit (20), --offset (0)
     Returns: list with employee name, items count, total amount.
     """
+    company_id = resolve_scope_company(conn, getattr(args, "company_id", None), getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
+    args.company_id = company_id
     ec = Table("expense_claim").as_("ec")
     e = Table("employee").as_("e")
 
@@ -3153,6 +3235,7 @@ def record_lifecycle_event(conn, args):
 
     # Validate employee
     emp = _validate_employee_exists(conn, args.employee_id)
+    _g03a_guard_read(conn, emp["company_id"], "hr_write")
 
     # Validate event type
     if args.event_type not in VALID_LIFECYCLE_EVENTS:
@@ -3234,6 +3317,9 @@ def status_action(conn, args):
     Returns: employee counts by status, department counts, leave summary,
              attendance summary, expense claims by status, recent lifecycle events.
     """
+    company_id = resolve_scope_company(conn, getattr(args, "company_id", None), getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
+    args.company_id = company_id
     emp_t = Table("employee")
 
     # Employee counts by status
@@ -3402,6 +3488,7 @@ def add_shift_type(conn, args):
     co_q = Q.from_(co_t).select(co_t.id).where(co_t.id == P())
     if not conn.execute(co_q.get_sql(), (company_id,)).fetchone():
         err(f"Company {company_id} not found")
+    _g03a_guard_read(conn, company_id, "hr_write")
 
     # Check unique name
     st_t = Table("shift_type")
@@ -3441,6 +3528,7 @@ def list_shift_types(conn, args):
     Optional: --company-id, --status, --limit, --offset
     """
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     st_t = Table("shift_type")
     q = Q.from_(st_t).select(st_t.star).where(st_t.company_id == P()).orderby(st_t.name)
     params = [company_id]
@@ -3477,6 +3565,7 @@ def update_shift_type(conn, args):
     if not existing:
         err(f"Shift type {shift_type_id} not found")
     old_values = row_to_dict(existing)
+    _g03a_guard_read(conn, existing["company_id"], "hr_write")
 
     updates = {}
     if args.name:
@@ -3571,6 +3660,7 @@ def assign_shift(conn, args):
     # The employee and the shift type must belong to the same company
     if emp_row["company_id"] != st_row["company_id"]:
         err(f"Employee {employee_id} and shift type {shift_type_id} belong to different companies")
+    _g03a_guard_read(conn, emp_row["company_id"], "hr_write")
 
     # Validate dates
     _validate_date = lambda d, n: None  # date format already enforced by arg parsing
@@ -3625,6 +3715,9 @@ def list_shift_assignments(conn, args):
 
     Optional: --employee-id, --shift-type-id, --status, --company-id, --limit, --offset
     """
+    company_id = resolve_scope_company(conn, getattr(args, "company_id", None), getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
+    args.company_id = company_id
     sa_t = Table("shift_assignment").as_("sa")
     st_t = Table("shift_type").as_("st")
     emp_t = Table("employee").as_("e")
@@ -3688,6 +3781,7 @@ def add_regularization_rule(conn, args):
     cq = Q.from_(co_t).select(co_t.id).where(co_t.id == P())
     if not conn.execute(cq.get_sql(), (args.company_id,)).fetchone():
         err(f"Company {args.company_id} not found")
+    _g03a_guard_read(conn, args.company_id, "hr_write")
 
     try:
         threshold = int(args.late_threshold_minutes)
@@ -3732,6 +3826,7 @@ def apply_attendance_regularization(conn, args):
     """
     if not args.company_id:
         err("--company-id is required")
+    _g03a_guard_read(conn, args.company_id, "hr_write")
 
     arr_t = Table("attendance_regularization_rule")
     rq = (Q.from_(arr_t).select(arr_t.star)
@@ -3840,6 +3935,7 @@ def add_employee_document(conn, args):
         err("--document-name is required")
 
     emp = _validate_employee_exists(conn, args.employee_id)
+    _g03a_guard_read(conn, emp["company_id"], "hr_write")
 
     doc_type = args.document_type.strip().lower()
     if doc_type not in VALID_DOCUMENT_TYPES:
@@ -3899,6 +3995,13 @@ def list_employee_documents(conn, args):
     """
     if not args.employee_id:
         err("--employee-id is required")
+    _emp_co = conn.execute(
+        "SELECT company_id FROM employee WHERE id = ?", (args.employee_id,)
+    ).fetchone()
+    if not _emp_co:
+        err("Record not accessible")
+    _g03a_guard_read(conn, _emp_co["company_id"])
+
 
     ed_t = Table("employee_document")
     q = (Q.from_(ed_t).select(ed_t.star)
@@ -3935,8 +4038,16 @@ def get_employee_document(conn, args):
     if not row:
         err(f"Employee document {args.document_id} not found")
 
+    _doc = row_to_dict(row)
+    _emp_co = conn.execute(
+        "SELECT company_id FROM employee WHERE id = ?", (_doc["employee_id"],)
+    ).fetchone()
+    if not _emp_co:
+        err("Record not accessible")
+    _g03a_guard_read(conn, _emp_co["company_id"])
+
     # Layer C: mask any government-ID shape in the free-text fields (display only).
-    ok(_mask_document_fields(row_to_dict(row)))
+    ok(_mask_document_fields(_doc))
 
 
 def check_expiring_documents(conn, args):
@@ -3944,6 +4055,9 @@ def check_expiring_documents(conn, args):
 
     Optional: --company-id, --days (default 30)
     """
+    company_id = resolve_scope_company(conn, getattr(args, "company_id", None), getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
+    args.company_id = company_id
     days = _parse_int_flag(args.days, "--days", minimum=0, default=30)
     today = date.today()
     cutoff = (today + timedelta(days=days)).isoformat()

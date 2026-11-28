@@ -57,6 +57,38 @@ VALID_FILING_STATUSES = (
 VALID_SLIP_COMPONENT_TYPES = ("earning", "deduction")
 
 
+# ---------------------------------------------------------------------------
+# P-06 read/write guard (A-4.3.10.3.67, written fresh from final behavior).
+# Thin wrapper over the core access interface (erpclaw_lib.access); no
+# provider registry here, no module loader, no legacy env var. With no
+# provider the core allows (upstream default); a registered provider
+# decides, and any denial or provider failure is a uniform deny.
+# ---------------------------------------------------------------------------
+
+
+def _g03a_guard_read(conn, company_id, permission="read"):
+    """Uniform deny: nonexistent and unauthorized look identical."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_company_access(conn, company_id, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Record not accessible")
+
+
+def _g03a_employee_company(conn, employee_id):
+    """Company of an employee, or uniform deny when the employee is missing."""
+    e_t = Table("employee")
+    row = conn.execute(
+        Q.from_(e_t).select(e_t.company_id).where(e_t.id == P()).get_sql(),
+        (employee_id,),
+    ).fetchone()
+    if not row:
+        err("Record not accessible")
+    return row["company_id"]
 def _parse_json_arg(value, name):
     """Parse a JSON string argument, returning the parsed value or erroring."""
     if value is None:
@@ -355,6 +387,7 @@ def add_salary_structure(conn, args):
 
     # Validate company
     _validate_company_exists(conn, company_id)
+    _g03a_guard_read(conn, company_id, "payroll_write")
 
     # Check uniqueness
     ss_t = Table("salary_structure")
@@ -502,6 +535,7 @@ def get_salary_structure(conn, args):
         err("--salary-structure-id is required")
 
     ss = _validate_salary_structure_exists(conn, args.salary_structure_id)
+    _g03a_guard_read(conn, ss["company_id"])
     ss_dict = row_to_dict(ss)
 
     # Fetch component details with component names
@@ -545,6 +579,7 @@ def list_salary_structures(conn, args):
 
     Optional: --company-id, --limit, --offset, --search
     """
+    _g03a_guard_read(conn, args.company_id)
     limit = int(args.limit or 20)
     offset = int(args.offset or 0)
 
@@ -623,6 +658,7 @@ def add_salary_assignment(conn, args):
             f"Salary structure belongs to company {ss['company_id']} but "
             f"employee belongs to company {company_id}. They must match."
         )
+    _g03a_guard_read(conn, company_id, "payroll_write")
 
     # Validate base amount
     try:
@@ -719,6 +755,12 @@ def list_salary_assignments(conn, args):
 
     Optional: --employee-id, --company-id, --limit, --offset, --from-date, --to-date
     """
+    if args.company_id:
+        _g03a_guard_read(conn, args.company_id)
+    elif args.employee_id:
+        _g03a_guard_read(conn, _g03a_employee_company(conn, args.employee_id))
+    else:
+        err("Record not accessible")
     limit = int(args.limit or 20)
     offset = int(args.offset or 0)
 
@@ -1212,6 +1254,7 @@ def add_garnishment(conn, args):
         err("--employee-id is required")
     _validate_employee_exists(conn, employee_id)
     company_id = _get_employee_company_id(conn, employee_id)
+    _g03a_guard_read(conn, company_id, "payroll_write")
 
     order_number = args.order_number
     if not order_number:
@@ -1272,6 +1315,7 @@ def update_garnishment(conn, args):
     row = conn.execute(q.get_sql(), (g_id,)).fetchone()
     if not row:
         err(f"Garnishment {g_id} not found")
+    _g03a_guard_read(conn, row["company_id"], "payroll_write")
 
     data = {}
     if args.status:
@@ -1304,6 +1348,12 @@ def list_garnishments(conn, args):
             f"Must be one of: {', '.join(VALID_GARNISHMENT_STATUSES)}")
     employee_id = args.employee_id
     company_id = args.company_id
+    if company_id:
+        _g03a_guard_read(conn, company_id)
+    elif employee_id:
+        _g03a_guard_read(conn, _g03a_employee_company(conn, employee_id))
+    else:
+        err("Record not accessible")
 
     wg_t = Table("wage_garnishment")
     q = Q.from_(wg_t).select(wg_t.star)
@@ -1335,6 +1385,7 @@ def get_garnishment(conn, args):
     row = conn.execute(q.get_sql(), (g_id,)).fetchone()
     if not row:
         err(f"Garnishment {g_id} not found")
+    _g03a_guard_read(conn, row["company_id"])
     ok(dict(row))
 
 
@@ -1352,6 +1403,7 @@ def status_action(conn, args):
     and income tax slabs.
     """
     # raw SQL — many queries use IS NULL in dynamic company_filter and 1=1 pattern
+    _g03a_guard_read(conn, args.company_id)
     company_filter = ""
     params = []
     if args.company_id:
@@ -2105,6 +2157,7 @@ def create_payroll_run(conn: sqlite3.Connection, args) -> None:
 
     # Company must exist
     _validate_company_exists(conn, company_id)
+    _g03a_guard_read(conn, company_id, "payroll_write")
 
     # Department must exist if specified
     if department_id:
@@ -2205,6 +2258,7 @@ def generate_salary_slips(conn: sqlite3.Connection, args) -> None:
         err(f"Payroll run is '{run['status']}', must be 'draft' to generate slips")
 
     company_id = run["company_id"]
+    _g03a_guard_read(conn, company_id, "payroll_write")
     period_start = run["period_start"]
     period_end = run["period_end"]
     frequency = run["payroll_frequency"]
@@ -2875,6 +2929,7 @@ def get_salary_slip(conn: sqlite3.Connection, args) -> None:
     if not slip:
         err(f"Salary slip {slip_id} not found")
 
+    _g03a_guard_read(conn, slip["company_id"])
     slip_dict = row_to_dict(slip)
 
     # Get details split by type
@@ -2930,6 +2985,19 @@ def list_salary_slips(conn: sqlite3.Connection, args) -> None:
     Returns:
         {"status":"ok", "count":N, "slips":[...]}
     """
+    if args.payroll_run_id:
+        pr_t = Table("payroll_run")
+        run = conn.execute(
+            Q.from_(pr_t).select(pr_t.company_id).where(pr_t.id == P()).get_sql(),
+            (args.payroll_run_id,)
+        ).fetchone()
+        if not run:
+            err("Record not accessible")
+        _g03a_guard_read(conn, run["company_id"])
+    elif args.employee_id:
+        _g03a_guard_read(conn, _g03a_employee_company(conn, args.employee_id))
+    else:
+        err("Record not accessible")
     limit = int(args.limit or "20")
     offset = int(args.offset or "0")
 
@@ -3034,6 +3102,7 @@ def submit_payroll_run(conn: sqlite3.Connection, args) -> None:
             conn.rollback()
             err(f"Payroll run is '{run['status']}', must be 'draft' to submit")
         company_id = run["company_id"]
+        _g03a_guard_read(conn, company_id, "post")
         period_end = run["period_end"]
         tax_year = int(period_end[:4])
 
@@ -3860,6 +3929,7 @@ def _payroll_tax_filing_data(conn, args, form):
     elif getattr(args, "quarter", None) is not None:
         err("Form 940 is annual; do not supply --quarter")
     _validate_company_exists(conn, company_id)
+    _g03a_guard_read(conn, company_id, "payroll_write")
     month = (quarter - 1) * 3 + 1 if quarter else 1
     start = date(year, month, 1)
     end = (date(year + 1, 1, 1) if month == 10 or not quarter
@@ -4021,6 +4091,7 @@ def generate_w2_data(conn: sqlite3.Connection, args) -> None:
     company = conn.execute(co_q.get_sql(), (company_id,)).fetchone()
     if not company:
         err(f"Company {company_id} not found")
+    _g03a_guard_read(conn, company_id, "payroll_write")
 
     company_name = company["name"]
     year_start = f"{tax_year}-01-01"
@@ -4267,6 +4338,7 @@ def update_employee_state_config(conn, args):
     emp_q = Q.from_(emp_t).select(emp_t.id).where(emp_t.id == P())
     if not conn.execute(emp_q.get_sql(), (employee_id,)).fetchone():
         err(f"Employee {employee_id} not found")
+    _g03a_guard_read(conn, _g03a_employee_company(conn, employee_id), "payroll_write")
 
     now = datetime.now(timezone.utc).isoformat()
     config_id = str(uuid.uuid4())
@@ -4383,6 +4455,7 @@ def add_overtime_policy(conn, args):
     co_q = Q.from_(co_t).select(co_t.id).where(co_t.id == P())
     if not conn.execute(co_q.get_sql(), (company_id,)).fetchone():
         err(f"Company {company_id} not found")
+    _g03a_guard_read(conn, company_id, "payroll_write")
 
     weekly_threshold = args.weekly_threshold or "40"
     daily_threshold = args.daily_threshold if hasattr(args, "daily_threshold") and args.daily_threshold else None
@@ -4751,6 +4824,7 @@ def add_employee_bank_account(conn, args):
     eq = Q.from_(emp_t).select(emp_t.id).where(emp_t.id == P())
     if not conn.execute(eq.get_sql(), (args.employee_id,)).fetchone():
         err(f"Employee {args.employee_id} not found")
+    _g03a_guard_read(conn, _g03a_employee_company(conn, args.employee_id), "bank_write")
 
     # Validate routing number: 9 digits
     routing = args.routing_number.strip()
@@ -4806,6 +4880,7 @@ def list_employee_bank_accounts(conn, args):
     """
     if not args.employee_id:
         err("--employee-id is required")
+    _g03a_guard_read(conn, _g03a_employee_company(conn, args.employee_id))
 
     eba_t = Table("employee_bank_account")
     q = (Q.from_(eba_t).select(eba_t.star)
@@ -4847,10 +4922,11 @@ def generate_nacha_file(conn, args):
     if not run:
         err(f"Payroll run {args.payroll_run_id} not found")
     run = row_to_dict(run)
+    company_id = run["company_id"]
+    _g03a_guard_read(conn, company_id, "bank_write")
     if run["status"] not in ("submitted", "paid"):
         err(f"Payroll run must be 'submitted' or 'paid', got '{run['status']}'")
 
-    company_id = run["company_id"]
 
     # Get company info
     co_t = Table("company")

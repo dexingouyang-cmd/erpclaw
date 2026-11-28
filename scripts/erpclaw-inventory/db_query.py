@@ -112,6 +112,26 @@ INTERNAL_MOVE_TYPES = ("material_transfer", "manufacture", "repack", "send_to_su
 # Helpers
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# P-06 read/write guard (A-4.3.10.3.67, written fresh from final behavior).
+# Thin wrapper over the core access interface (erpclaw_lib.access); no
+# provider registry here, no module loader, no legacy env var. With no
+# provider the core allows (upstream default); a registered provider
+# decides, and any denial or provider failure is a uniform deny.
+# ---------------------------------------------------------------------------
+
+
+def _g03a_guard_read(conn, company_id, permission="read"):
+    """Uniform deny: nonexistent and unauthorized look identical."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_company_access(conn, company_id, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Record not accessible")
 def _parse_json_arg(value, name):
     if value is None:
         return None
@@ -416,6 +436,13 @@ def get_item(conn, args):
     item = conn.execute(q.get_sql(), (args.item_id,)).fetchone()
     if not item:
         err(f"Item {args.item_id} not found")
+    if item["item_group_id"]:
+        ig_t = Table("item_group")
+        ig_q = Q.from_(ig_t).select(ig_t.company_id).where(ig_t.id == P())
+        ig = conn.execute(ig_q.get_sql(), (item["item_group_id"],)).fetchone()
+        if ig and ig["company_id"]:
+            _g03a_guard_read(conn, ig["company_id"])
+
 
     data = row_to_dict(item)
 
@@ -468,6 +495,8 @@ def list_items(conn, args):
     warehouse_id = getattr(args, "warehouse_id", None)
 
     company_id = getattr(args, "company_id", None)
+    if company_id:
+        _g03a_guard_read(conn, company_id)
 
     # Build count query
     count_q = Q.from_(i).select(fn.Count("*"))
@@ -708,6 +737,8 @@ def list_item_groups(conn, args):
     t = Table("item_group")
 
     company_id = getattr(args, "company_id", None)
+    if company_id:
+        _g03a_guard_read(conn, company_id)
 
     count_q = Q.from_(t).select(fn.Count("*"))
     if company_id:
@@ -764,6 +795,7 @@ def add_bin_location(conn, args):
     parent = conn.execute(query.get_sql(), (args.parent_id, args.company_id)).fetchone()
     if not parent:
         err("Parent must be a warehouse group belonging to --company-id")
+    _g03a_guard_read(conn, args.company_id, "draft")
     account_id = getattr(args, "account_id", None) or parent["account_id"]
     acct = Table("account")
     query = (Q.from_(acct).select(acct.id).where(acct.id == P())
@@ -793,6 +825,7 @@ def add_warehouse(conn, args):
     co_q = Q.from_(co_t).select(co_t.id).where(co_t.id == P())
     if not conn.execute(co_q.get_sql(), (args.company_id,)).fetchone():
         err(f"Company {args.company_id} not found")
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     wh_type = args.warehouse_type or "stores"
     if wh_type not in VALID_WAREHOUSE_TYPES:
@@ -879,6 +912,7 @@ def update_warehouse(conn, args):
                 err(f"Warehouse name '{value}' matches more than one warehouse; "
                     f"pass the warehouse id or --company-id")
     args.warehouse_id = wh["id"]  # normalize to id
+    _g03a_guard_read(conn, wh["company_id"], "draft")
 
     data, updated_fields = {}, []
 
@@ -922,6 +956,7 @@ def list_warehouses(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     w = Table("warehouse").as_("w")
 
@@ -1141,6 +1176,7 @@ def add_stock_entry(conn, args, *, purpose_reference=None):
     co_q = Q.from_(co_t).select(co_t.id).where(co_t.id == P())
     if not conn.execute(co_q.get_sql(), (args.company_id,)).fetchone():
         err(f"Company {args.company_id} not found")
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     dims_obj = _parse_stock_dimensions(args)
     if dims_obj:
@@ -1590,6 +1626,7 @@ def get_stock_entry(conn, args):
     se = conn.execute(se_q.get_sql(), (args.stock_entry_id,)).fetchone()
     if not se:
         err(f"Stock entry {args.stock_entry_id} not found")
+    _g03a_guard_read(conn, se["company_id"])
     if scope_company_id and se["company_id"] != scope_company_id:
         err(f"Stock entry {args.stock_entry_id} belongs to another company")
 
@@ -1613,6 +1650,8 @@ def get_stock_entry(conn, args):
 
 def list_stock_entries(conn, args):
     """List stock entries with filtering."""
+    if args.company_id:
+        _g03a_guard_read(conn, args.company_id)
     se = Table("stock_entry").as_("se")
 
     count_q = Q.from_(se).select(fn.Count("*"))
@@ -2180,7 +2219,7 @@ def get_stock_balance_action(conn, args):
     if not args.warehouse_id:
         err("--warehouse-id is required")
 
-    _warehouse_company_guard(conn, args, args.warehouse_id)
+    _g03a_guard_read(conn, _warehouse_company_guard(conn, args, args.warehouse_id))
     balance = get_stock_balance(conn, args.item_id, args.warehouse_id)
     ok({"item_id": args.item_id, "warehouse_id": args.warehouse_id,
          "qty": balance["qty"], "valuation_rate": balance["valuation_rate"],
@@ -2196,6 +2235,7 @@ def stock_balance_report(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     # This query uses decimal_sum() aggregate and a correlated subquery for
     # valuation_rate — kept as raw SQL due to complexity of correlated subquery
@@ -2265,6 +2305,10 @@ def stock_ledger_report(conn, args):
         company_id = None
     else:
         company_id = resolve_scope_company(conn, getattr(args, "company_id", None), getattr(args, "company_name", None))
+    if company_id is not None:
+        _g03a_guard_read(conn, company_id)
+    elif getattr(args, "warehouse_id", None):
+        _g03a_guard_read(conn, _warehouse_company_guard(conn, args, args.warehouse_id))
     sle = Table("stock_ledger_entry").as_("sle")
     i = Table("item").as_("i")
     w = Table("warehouse").as_("w")
@@ -2350,6 +2394,7 @@ def add_batch(conn, args):
 
 def list_batches(conn, args):
     """List batches with optional filters."""
+    _g03a_guard_read(conn, _warehouse_company_guard(conn, args, args.warehouse_id))
     limit, offset = _parse_paging(args)
 
     if args.warehouse_id:
@@ -2461,6 +2506,7 @@ def add_serial_number(conn, args):
 
 def list_serial_numbers(conn, args):
     """List serial numbers with optional filters."""
+    _g03a_guard_read(conn, _warehouse_company_guard(conn, args, args.warehouse_id))
     sn = Table("serial_number").as_("sn")
     i = Table("item").as_("i")
 
@@ -2687,6 +2733,7 @@ def add_stock_reconciliation(conn, args):
     co_q = Q.from_(co_t).select(co_t.id).where(co_t.id == P())
     if not conn.execute(co_q.get_sql(), (args.company_id,)).fetchone():
         err(f"Company {args.company_id} not found")
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     dims_obj = _parse_stock_dimensions(args)
     if dims_obj:
@@ -3208,6 +3255,7 @@ def list_stock_revaluations(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     limit, offset = _parse_paging(args)
 
@@ -3263,6 +3311,7 @@ def get_stock_revaluation(conn, args):
     if not row:
         err(f"Stock revaluation {reval_id} not found")
 
+    _g03a_guard_read(conn, row["company_id"])
     result = row_to_dict(row)
 
     # Include SLE entries
@@ -3358,6 +3407,7 @@ def status_action(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     item_t = Table("item")
     items_q = Q.from_(item_t).select(fn.Count("*").as_("cnt"))
@@ -3410,6 +3460,7 @@ def check_reorder(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     # Get items with a meaningful reorder_level set
     # Uses IS NULL / IS NOT NULL comparisons — kept as raw SQL (rule 16)
@@ -3482,6 +3533,7 @@ def _check_warehouse_reorder_rules(conn, args):
     if not company and not company_name:
         err("--company-id is required for warehouse reorder rules")
     company = resolve_scope_company(conn, company, company_name)
+    _g03a_guard_read(conn, company)
     as_of = _parse_demand_date(getattr(args, "as_of_date", None), "--as-of-date")
     rules = _parse_json_arg(args.reorder_rules, "reorder-rules")
     if not isinstance(rules, list) or not 1 <= len(rules) <= 100:
@@ -3651,6 +3703,7 @@ def inventory_demand_forecast(conn, args):
         getattr(args, "horizon_days", None), "--horizon-days")
 
     company_id = resolve_scope_company(conn, company_id_arg, company_name_arg)
+    _g03a_guard_read(conn, company_id)
 
     item_t = Table("item")
     item_q = (Q.from_(item_t)
@@ -3760,6 +3813,7 @@ def standard_cost_variance_report(conn, args):
         err("--from-date must not be later than --to-date")
 
     company_id = resolve_scope_company(conn, company_id_arg, company_name_arg)
+    _g03a_guard_read(conn, company_id)
 
     item_id = getattr(args, "item_id", None)
     warehouse_id = getattr(args, "warehouse_id", None)
@@ -3994,6 +4048,7 @@ def get_projected_qty(conn, args):
         err(f"Warehouse {args.warehouse_id} not found")
 
     wh_company = _warehouse_company_guard(conn, args, args.warehouse_id)
+    _g03a_guard_read(conn, wh_company)
 
     # 1. Actual qty from SLE
     balance = get_stock_balance(conn, args.item_id, args.warehouse_id)
@@ -4508,6 +4563,7 @@ def add_putaway_rule(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id, "draft")
 
     wh_t = Table("warehouse")
     wh = conn.execute(Q.from_(wh_t).select(wh_t.id).where(wh_t.id == P()).get_sql(),
@@ -4542,6 +4598,7 @@ def list_putaway_rules(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
     sql = "SELECT * FROM putaway_rule WHERE company_id = ?"
     params = [company_id]
     if getattr(args, 'active_only', False):
@@ -4561,6 +4618,7 @@ def update_putaway_rule(conn, args):
     rule = conn.execute("SELECT * FROM putaway_rule WHERE id = ?", (args.id,)).fetchone()
     if not rule:
         err(f"Putaway rule {args.id} not found")
+    _g03a_guard_read(conn, rule["company_id"], "draft")
 
     data, updated = {}, []
     if args.name is not None:
@@ -4593,6 +4651,7 @@ def delete_putaway_rule(conn, args):
     rule = conn.execute("SELECT * FROM putaway_rule WHERE id = ?", (args.id,)).fetchone()
     if not rule:
         err(f"Putaway rule {args.id} not found")
+    _g03a_guard_read(conn, rule["company_id"], "draft")
     conn.execute(
         "UPDATE putaway_rule SET is_active = 0, updated_at = CAST(CURRENT_TIMESTAMP AS TEXT) WHERE id = ?",
         (args.id,),
@@ -4779,6 +4838,7 @@ def create_pick_list(conn, args):
     if not so:
         err(f"Sales order {args.sales_order_id} not found")
     so_dict = row_to_dict(so)
+    _g03a_guard_read(conn, so_dict["company_id"], "draft")
     if so_dict["status"] not in ("confirmed", "partially_delivered"):
         err(f"Cannot create pick list: sales order is '{so_dict['status']}' "
             f"(must be 'confirmed' or 'partially_delivered')")
@@ -4840,6 +4900,7 @@ def add_pick_list_item(conn, args):
     pl = conn.execute("SELECT * FROM pick_list WHERE id = ?", (args.pick_list_id,)).fetchone()
     if not pl:
         err(f"Pick list {args.pick_list_id} not found")
+    _g03a_guard_read(conn, pl["company_id"], "draft")
     if pl["status"] != "draft":
         err(f"Cannot add line: pick list is '{pl['status']}' (must be 'draft')")
     item = conn.execute("SELECT id FROM item WHERE id = ?", (args.item_id,)).fetchone()
@@ -5104,6 +5165,7 @@ def add_reservation(conn, args):
     wh = conn.execute("SELECT id, company_id FROM warehouse WHERE id = ?", (warehouse_id,)).fetchone()
     if not wh:
         err(f"Warehouse {warehouse_id} not found")
+    _g03a_guard_read(conn, wh["company_id"], "draft")
     try:
         qty = to_decimal(args.qty)
     except (InvalidOperation, ValueError):
@@ -5166,7 +5228,16 @@ def list_reservations(conn, args):
         sql += " AND item_id = ?"; params.append(args.item_id)
     warehouse_id = args.warehouse_id or getattr(args, 'warehouse', None)
     if warehouse_id:
+        _g03a_guard_read(conn, _warehouse_company_guard(conn, args, warehouse_id))
         sql += " AND warehouse_id = ?"; params.append(warehouse_id)
+    elif getattr(args, 'company_id', None):
+        # Caller-supplied company scope is guarded and filtered directly.
+        _g03a_guard_read(conn, args.company_id)
+        sql += " AND company_id = ?"; params.append(args.company_id)
+    else:
+        # No warehouse and no company scope: unfiltered listing would
+        # return every company's reservations (fail-closed).
+        err("Record not accessible")
     # --status is overloaded (item status) at the parser level; accept the
     # canonical --reservation-status, else a --status value if it names a
     # reservation state.
@@ -5286,6 +5357,7 @@ def get_best_alternative_for_item(conn, args):
         err("--required-qty cannot be negative")
     warehouse_id = args.warehouse_id or getattr(args, 'warehouse', None)
     if warehouse_id:
+        _g03a_guard_read(conn, _warehouse_company_guard(conn, args, warehouse_id))
         wh_t = Table("warehouse")
         if not conn.execute(Q.from_(wh_t).select(wh_t.id).where(wh_t.id == P()).get_sql(),
                             (warehouse_id,)).fetchone():

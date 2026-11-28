@@ -78,6 +78,26 @@ REQUIRED_TABLES = ["company", "account", "item"]
 VALID_FREQUENCIES = ("weekly", "monthly", "quarterly", "semi_annually", "annually")
 
 
+# ---------------------------------------------------------------------------
+# P-06 read/write guard (A-4.3.10.3.67, written fresh from final behavior).
+# Thin wrapper over the core access interface (erpclaw_lib.access); no
+# provider registry here, no module loader, no legacy env var. With no
+# provider the core allows (upstream default); a registered provider
+# decides, and any denial or provider failure is a uniform deny.
+# ---------------------------------------------------------------------------
+
+
+def _g03a_guard_read(conn, company_id, permission="read"):
+    """Uniform deny: nonexistent and unauthorized look identical."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_company_access(conn, company_id, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Record not accessible")
 def _dimension_input(args):
     try:
         return parse_dimension_input(
@@ -397,6 +417,7 @@ def add_supplier(conn, args):
     company_row = conn.execute(q.get_sql(), (args.company_id,)).fetchone()
     if not company_row:
         err(f"Company {args.company_id} not found")
+    _g03a_guard_read(conn, args.company_id, "draft")
     company_currency = company_row["default_currency"]
 
     supplier_type = args.supplier_type or "company"
@@ -463,6 +484,7 @@ def update_supplier(conn, args):
     if not supplier:
         err(f"Supplier {args.supplier_id} not found",
              suggestion="Use 'list suppliers' to see available suppliers.")
+    _g03a_guard_read(conn, supplier["company_id"], "draft")
     args.supplier_id = supplier["id"]  # normalize to id
 
     data, updated_fields = {}, []
@@ -527,6 +549,7 @@ def get_supplier(conn, args):
                                 (args.supplier_id, args.supplier_id)).fetchone()
     if not supplier:
         err(f"Supplier {args.supplier_id} not found")
+    _g03a_guard_read(conn, supplier["company_id"])
     if scope_company_id and supplier["company_id"] != scope_company_id:
         err(f"Supplier {args.supplier_id} belongs to another company")
 
@@ -554,6 +577,7 @@ def get_supplier(conn, args):
 def list_suppliers(conn, args):
     """List suppliers with filtering."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     s = Table("supplier").as_("s")
     params = []
 
@@ -613,6 +637,7 @@ def add_material_request(conn, args):
     q = Q.from_(company_t).select(company_t.id).where(company_t.id == P())
     if not conn.execute(q.get_sql(), (args.company_id,)).fetchone():
         err(f"Company {args.company_id} not found")
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     items = _parse_json_arg(args.items, "items")
     if not items or not isinstance(items, list):
@@ -693,6 +718,7 @@ def submit_material_request(conn, args):
 def list_material_requests(conn, args):
     """List material requests."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     mr = Table("material_request").as_("mr")
     params = []
 
@@ -744,6 +770,7 @@ def get_material_request(conn, args):
     if not mr:
         err(f"Material request {args.material_request_id} not found")
 
+    _g03a_guard_read(conn, mr["company_id"])
     data = row_to_dict(mr)
 
     mri = Table("material_request_item").as_("mri")
@@ -776,6 +803,7 @@ def add_rfq(conn, args):
     q = Q.from_(company_t).select(company_t.id).where(company_t.id == P())
     if not conn.execute(q.get_sql(), (args.company_id,)).fetchone():
         err(f"Company {args.company_id} not found")
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     items = _parse_json_arg(args.items, "items")
     suppliers = _parse_json_arg(args.suppliers, "suppliers")
@@ -867,6 +895,7 @@ def _reviewed_rfq(conn, args):
 def create_rfq_supplier_request(conn, args):
     """Prepare and retain unsent supplier requests for explicit human review."""
     rfq = _reviewed_rfq(conn, args)
+    _g03a_guard_read(conn, rfq["company_id"], "draft")
     if rfq["status"] not in ("draft", "submitted", "quotation_received"):
         err("Cannot prepare communications for a cancelled RFQ")
     kind = getattr(args, "communication_kind", None) or "request"
@@ -998,6 +1027,7 @@ def create_rfq_supplier_request(conn, args):
 def list_rfq_supplier_requests(conn, args):
     """Read company-scoped unsent preparations without changing any state."""
     rfq = _reviewed_rfq(conn, args)
+    _g03a_guard_read(conn, rfq["company_id"])
     table = Table("rfq_supplier_request")
     query = (Q.from_(table).select(table.id, table.prepared_at, table.snapshot)
              .where(table.company_id == P()).where(table.rfq_id == P())
@@ -1054,6 +1084,7 @@ def submit_rfq(conn, args):
 def list_rfqs(conn, args):
     """List RFQs."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     r = Table("request_for_quotation").as_("r")
     params = []
 
@@ -1100,6 +1131,7 @@ def add_supplier_quotation(conn, args):
     rfq = conn.execute(q.get_sql(), (args.rfq_id,)).fetchone()
     if not rfq:
         err(f"RFQ {args.rfq_id} not found")
+    _g03a_guard_read(conn, rfq["company_id"], "draft")
 
     sup_t = Table("supplier")
     q = (Q.from_(sup_t).select(sup_t.star)
@@ -1205,6 +1237,8 @@ def add_supplier_quotation(conn, args):
 
 def list_supplier_quotations(conn, args):
     """List supplier quotations."""
+    company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     sq = Table("supplier_quotation").as_("sq")
     s = Table("supplier").as_("s")
     params = []
@@ -1214,6 +1248,9 @@ def list_supplier_quotations(conn, args):
               .left_join(s).on(s.id == sq.supplier_id)
               .select(sq.star, s.name.as_("supplier_name")))
 
+    count_q = count_q.where(sq.company_id == P())
+    data_q = data_q.where(sq.company_id == P())
+    params.append(company_id)
     if args.rfq_id:
         count_q = count_q.where(sq.rfq_id == P())
         data_q = data_q.where(sq.rfq_id == P())
@@ -1253,6 +1290,7 @@ def compare_supplier_quotations(conn, args):
     if not rfq:
         err(f"RFQ {args.rfq_id} not found")
 
+    _g03a_guard_read(conn, rfq["company_id"])
     # Get all RFQ items
     ri = Table("rfq_item").as_("ri")
     i_t = Table("item").as_("i")
@@ -1355,6 +1393,7 @@ def add_purchase_order(conn, args):
         err(f"Company {args.company_id} not found")
     if supplier["company_id"] != args.company_id:
         err(f"Supplier {args.supplier_id} belongs to another company")
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     items = _parse_json_arg(args.items, "items")
     if not items or not isinstance(items, list):
@@ -1447,6 +1486,7 @@ def update_purchase_order(conn, args):
     po = conn.execute(q.get_sql(), (args.purchase_order_id,)).fetchone()
     if not po:
         err(f"Purchase order {args.purchase_order_id} not found")
+    _g03a_guard_read(conn, po["company_id"], "draft")
     if po["status"] != "draft":
         err(f"Cannot update: PO is '{po['status']}' (must be 'draft')",
              suggestion="Cancel the document first, then make changes.")
@@ -1564,6 +1604,7 @@ def get_purchase_order(conn, args):
     if not po:
         err(f"Purchase order {args.purchase_order_id} not found")
 
+    _g03a_guard_read(conn, po["company_id"])
     data = row_to_dict(po)
 
     # Items with received/invoiced status
@@ -1604,6 +1645,7 @@ def get_purchase_order(conn, args):
 def list_purchase_orders(conn, args):
     """List purchase orders."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     po = Table("purchase_order").as_("po")
     s = Table("supplier").as_("s")
     params = []
@@ -1985,6 +2027,7 @@ def get_purchase_receipt(conn, args):
     if not pr:
         err(f"Purchase receipt {args.purchase_receipt_id} not found")
 
+    _g03a_guard_read(conn, pr["company_id"])
     data = row_to_dict(pr)
 
     pri = Table("purchase_receipt_item").as_("pri")
@@ -2007,6 +2050,7 @@ def get_purchase_receipt(conn, args):
 def list_purchase_receipts(conn, args):
     """List purchase receipts."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     pr = Table("purchase_receipt").as_("pr")
     s = Table("supplier").as_("s")
     params = []
@@ -2060,6 +2104,7 @@ def submit_purchase_receipt(conn, args):
     pr = conn.execute(q.get_sql(), (args.purchase_receipt_id,)).fetchone()
     if not pr:
         err(f"Purchase receipt {args.purchase_receipt_id} not found")
+    _g03a_guard_read(conn, pr["company_id"], "post")
     if pr["status"] != "draft":
         err(f"Cannot submit: receipt is '{pr['status']}' (must be 'draft')")
 
@@ -2408,6 +2453,7 @@ def cancel_purchase_receipt(conn, args):
     pr = conn.execute(q.get_sql(), (args.purchase_receipt_id,)).fetchone()
     if not pr:
         err(f"Purchase receipt {args.purchase_receipt_id} not found")
+    _g03a_guard_read(conn, pr["company_id"], "post")
     if pr["status"] != "submitted":
         err(f"Cannot cancel: receipt is '{pr['status']}' (must be 'submitted')")
 
@@ -2606,6 +2652,7 @@ def capture_vendor_bill(conn, args):
 def add_captured_vendor_bill(conn, args):
     """Save separately reviewed fields against the exact local capture bytes."""
     _capture_company(conn, args)
+    _g03a_guard_read(conn, args.company_id, "draft")
     _, _, digest = _capture_bytes(args)
     expected = getattr(args, "capture_sha256", None)
     if not isinstance(expected, str) or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
@@ -2648,6 +2695,7 @@ def add_vendor_bill_intake(conn, args):
             err(f"{key} must be nonempty text of at most 200 characters")
     if not getattr(args, "company_id", None) or args.company_id != bill["company_id"]:
         err("--company-id must match the reviewed bill's company_id")
+    _g03a_guard_read(conn, bill["company_id"], "draft")
     for key in ("posting_date", "due_date"):
         value = bill.get(key)
         if key == "due_date" and value is None:
@@ -2704,6 +2752,7 @@ def add_vendor_bill_intake(conn, args):
 def create_purchase_invoice(conn, args):
     """Create a purchase invoice (from PO, GRN, or standalone)."""
     company_id = args.company_id
+    _g03a_guard_read(conn, company_id, "draft")
     supplier_id = args.supplier_id
     items_arg = _parse_json_arg(args.items, "items") if args.items else None
     posting_date = args.posting_date or _today()
@@ -2997,6 +3046,7 @@ def update_purchase_invoice(conn, args):
     pi = conn.execute(q.get_sql(), (args.purchase_invoice_id,)).fetchone()
     if not pi:
         err(f"Purchase invoice {args.purchase_invoice_id} not found")
+    _g03a_guard_read(conn, pi["company_id"], "draft")
     if pi["status"] != "draft":
         err(f"Cannot update: invoice is '{pi['status']}' (must be 'draft')",
              suggestion="Cancel the document first, then make changes.")
@@ -3134,6 +3184,7 @@ def get_purchase_invoice(conn, args):
     pi = conn.execute(q.get_sql(), (args.purchase_invoice_id,)).fetchone()
     if not pi:
         err(f"Purchase invoice {args.purchase_invoice_id} not found")
+    _g03a_guard_read(conn, pi["company_id"])
     if scope_company_id and pi["company_id"] != scope_company_id:
         err(f"Purchase invoice {args.purchase_invoice_id} belongs to another company")
 
@@ -3167,6 +3218,7 @@ def get_purchase_invoice(conn, args):
 def list_purchase_invoices(conn, args):
     """List purchase invoices."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     pi = Table("purchase_invoice").as_("pi")
     s = Table("supplier").as_("s")
     params = []
@@ -4016,6 +4068,16 @@ def submit_purchase_invoice(conn, args):
     If update_stock=1, also creates SLE + inventory GL."""
     if not args.purchase_invoice_id:
         err("--purchase-invoice-id is required")
+    # Guard row fetched first; not-found message kept as-is.
+    _pi_guard_t = Table("purchase_invoice")
+    _pi_guard_q = (Q.from_(_pi_guard_t).select(_pi_guard_t.company_id)
+                   .where(_pi_guard_t.id == P()))
+    _pi_guard_row = conn.execute(
+        _pi_guard_q.get_sql(), (args.purchase_invoice_id,)).fetchone()
+    if not _pi_guard_row:
+        err(f"Purchase invoice {args.purchase_invoice_id} not found")
+    _g03a_guard_read(conn, _pi_guard_row["company_id"], "post")
+
 
     try:
         resp = _submit_purchase_invoice_in_txn(conn, args.purchase_invoice_id)
@@ -4104,6 +4166,7 @@ def cancel_purchase_invoice(conn, args):
     pi = conn.execute(q.get_sql(), (args.purchase_invoice_id,)).fetchone()
     if not pi:
         err(f"Purchase invoice {args.purchase_invoice_id} not found")
+    _g03a_guard_read(conn, pi["company_id"], "post")
     if pi["status"] not in ("submitted", "overdue", "partially_paid"):
         err(f"Cannot cancel: invoice is '{pi['status']}' "
              f"(must be 'submitted', 'overdue', or 'partially_paid')")
@@ -4249,6 +4312,7 @@ def create_debit_note(conn, args):
     orig = conn.execute(q.get_sql(), (args.against_invoice_id,)).fetchone()
     if not orig:
         err(f"Purchase invoice {args.against_invoice_id} not found")
+    _g03a_guard_read(conn, orig["company_id"], "draft")
     if orig["status"] not in ("submitted", "partially_paid", "paid", "overdue"):
         err(f"Cannot create debit note: invoice status is '{orig['status']}'")
 
@@ -4437,6 +4501,7 @@ def add_landed_cost_voucher(conn, args):
         err("--purchase-receipt-ids must be a non-empty JSON array")
     if not charges or not isinstance(charges, list):
         err("--charges must be a non-empty JSON array")
+    _g03a_guard_read(conn, args.company_id, "post")
 
     seen_pr_ids = []
     for pr_id in pr_ids:
@@ -4763,6 +4828,7 @@ def list_landed_cost_vouchers(conn, args):
     """List landed cost vouchers for a company (newest first)."""
     if not args.company_id:
         err("--company-id is required")
+    _g03a_guard_read(conn, args.company_id)
 
     limit = int(args.limit or "20")
     offset = int(args.offset or "0")
@@ -4802,6 +4868,7 @@ def get_landed_cost_voucher(conn, args):
     if not lcv:
         err(f"Landed cost voucher {args.landed_cost_voucher_id} not found")
 
+    _g03a_guard_read(conn, lcv["company_id"])
     lcc_t = Table("landed_cost_charge")
     cq = (Q.from_(lcc_t).select(lcc_t.star)
           .where(lcc_t.landed_cost_voucher_id == P()))
@@ -4820,6 +4887,7 @@ def get_landed_cost_voucher(conn, args):
 def list_landed_cost_voucher_anomalies(conn, args):
     """List submitted vouchers naming another company's receipt line or repeating a line."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
 
     limit = int(args.limit or "20")
     offset = int(args.offset or "0")
@@ -4937,6 +5005,7 @@ def cancel_landed_cost_voucher(conn, args):
     lcv = conn.execute(q.get_sql(), (args.landed_cost_voucher_id,)).fetchone()
     if not lcv:
         err(f"Landed cost voucher {args.landed_cost_voucher_id} not found")
+    _g03a_guard_read(conn, lcv["company_id"], "post")
     if lcv["status"] == "cancelled":
         err("Cannot cancel: landed cost voucher is already cancelled")
 
@@ -5065,6 +5134,7 @@ def update_three_way_match_policy(conn, args):
 def status_action(conn, args):
     """Buying summary for a company."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
 
     sup_t = Table("supplier")
     q = (Q.from_(sup_t)
@@ -5142,6 +5212,7 @@ def import_suppliers(conn, args):
     company_row = conn.execute(company_q.get_sql(), (company_id,)).fetchone()
     if not company_row:
         err(f"Company {company_id} not found")
+    _g03a_guard_read(conn, company_id, "draft")
     company_currency = company_row["default_currency"]
 
     from erpclaw_lib.csv_import import validate_csv, parse_csv_rows
@@ -5313,6 +5384,7 @@ def add_blanket_po(conn, args):
     cq = Q.from_(company_t).select(company_t.id).where(company_t.id == P())
     if not conn.execute(cq.get_sql(), (args.company_id,)).fetchone():
         err(f"Company {args.company_id} not found")
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     if args.valid_to <= args.valid_from:
         err("--valid-to must be after --valid-from")
@@ -5416,6 +5488,7 @@ def get_blanket_po(conn, args):
     if not bo:
         err(f"Blanket order {args.blanket_order_id} not found")
 
+    _g03a_guard_read(conn, bo["company_id"])
     data = row_to_dict(bo)
 
     # Fetch items
@@ -5434,6 +5507,7 @@ def get_blanket_po(conn, args):
 def list_blanket_pos(conn, args):
     """List blanket purchase orders."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     bo = _t_blanket_order.as_("bo")
     params = []
     crit = (bo.blanket_order_type == ValueWrapper("buying"))
@@ -5481,6 +5555,7 @@ def create_po_from_blanket(conn, args):
     bo = conn.execute(boq.get_sql(), (args.blanket_order_id,)).fetchone()
     if not bo:
         err(f"Blanket order {args.blanket_order_id} not found")
+    _g03a_guard_read(conn, bo["company_id"], "draft")
     if bo["status"] != "active":
         err(f"Cannot create PO: blanket order is '{bo['status']}' (must be 'active')")
     if bo["blanket_order_type"] != "buying":
@@ -5624,6 +5699,7 @@ def create_po_from_so(conn, args):
     so = conn.execute(soq.get_sql(), (args.sales_order_id,)).fetchone()
     if not so:
         err(f"Sales order {args.sales_order_id} not found")
+    _g03a_guard_read(conn, so["company_id"], "draft")
     if so["status"] not in ("draft", "confirmed"):
         err(f"Cannot create PO: sales order is '{so['status']}' (must be 'draft' or 'confirmed')")
 
@@ -5786,6 +5862,7 @@ def create_po_from_material_request(conn, args):
     mr = conn.execute(q.get_sql(), (args.material_request_id,)).fetchone()
     if not mr:
         err(f"Material request {args.material_request_id} not found")
+    _g03a_guard_read(conn, mr["company_id"], "draft")
     if mr["status"] == "draft":
         err("Cannot create PO: material request is 'draft' (must be submitted first)",
             suggestion="Run submit-material-request, then retry.")
@@ -6018,6 +6095,7 @@ def add_recurring_bill_template(conn, args):
     cq = Q.from_(company_t).select(company_t.id).where(company_t.id == P())
     if not conn.execute(cq.get_sql(), (args.company_id,)).fetchone():
         err(f"Company {args.company_id} not found")
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     # Validate supplier
     sup_t = Table("supplier")
@@ -6100,6 +6178,7 @@ def update_recurring_bill_template(conn, args):
     rt = conn.execute(rtq.get_sql(), (args.template_id,)).fetchone()
     if not rt:
         err(f"Recurring bill template {args.template_id} not found")
+    _g03a_guard_read(conn, rt["company_id"], "draft")
     old_status = row_to_dict(rt).get("status")
     if old_status == "cancelled":
         err(f"Recurring bill template {args.template_id} is 'cancelled' and cannot be changed")
@@ -6188,6 +6267,7 @@ def update_recurring_bill_template(conn, args):
 def list_recurring_bill_templates(conn, args):
     """List recurring bill templates."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     rt = _t_recurring_bill_template.as_("rt")
     params = [company_id]
     crit = (rt.company_id == P())
@@ -6593,6 +6673,7 @@ def add_commitment_worksheet(conn, args):
     if not company_id:
         err("--company-id is required")
     company = _worksheet_row(conn, "company", company_id, company_id)
+    _g03a_guard_read(conn, company_id, "draft")
     try:
         def pairs(items):
             result = {}
@@ -6735,6 +6816,7 @@ def get_commitment_worksheet(conn, args):
     company_id = getattr(args, "company_id", None)
     if not company_id or not getattr(args, "worksheet_id", None):
         err("--company-id and --worksheet-id are required")
+    _g03a_guard_read(conn, company_id)
     _worksheet_row(conn, "company", company_id, company_id)
     table = Table("audit_log")
     q = (Q.from_(table).select(table.new_values).where(table.skill == P()).where(table.action == P())

@@ -112,6 +112,26 @@ _t_blanket_order_item = Table("blanket_order_item")
 # Helpers
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# P-06 read/write guard (A-4.3.10.3.67, written fresh from final behavior).
+# Thin wrapper over the core access interface (erpclaw_lib.access); no
+# provider registry here, no module loader, no legacy env var. With no
+# provider the core allows (upstream default); a registered provider
+# decides, and any denial or provider failure is a uniform deny.
+# ---------------------------------------------------------------------------
+
+
+def _g03a_guard_read(conn, company_id, permission="read"):
+    """Uniform deny: nonexistent and unauthorized look identical."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_company_access(conn, company_id, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Record not accessible")
 def _parse_json_arg(value, name):
     if value is None:
         return None
@@ -532,6 +552,7 @@ def add_customer(conn, args):
     if not company_row:
         err(f"Company {args.company_id} not found")
     company_currency = company_row["default_currency"]
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     customer_type = args.customer_type or "company"
     if customer_type not in VALID_CUSTOMER_TYPES:
@@ -605,6 +626,7 @@ def update_customer(conn, args):
     if not cust:
         err(f"Customer {args.customer_id} not found",
              suggestion="Use 'list customers' to see available customers.")
+    _g03a_guard_read(conn, cust["company_id"], "draft")
     args.customer_id = cust["id"]  # normalize to id
 
     data, updated_fields = {}, []
@@ -687,6 +709,7 @@ def get_customer(conn, args):
              suggestion="Use 'list customers' to see available customers.")
     if scope_company_id and cust["company_id"] != scope_company_id:
         err(f"Customer {args.customer_id} belongs to another company")
+    _g03a_guard_read(conn, cust["company_id"])
 
     data = row_to_dict(cust)
 
@@ -715,6 +738,7 @@ def get_customer(conn, args):
 def list_customers(conn, args):
     """Query customers with filtering."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     c = _t_customer.as_("c")
     params = []
 
@@ -781,6 +805,7 @@ def add_quotation(conn, args):
         err(f"Company {args.company_id} not found")
     if cust_row["company_id"] != args.company_id:
         err(f"Customer {args.customer_id} belongs to another company")
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     dimensions_text = _resolve_dimensions_text(conn, args)
 
@@ -843,6 +868,7 @@ def update_quotation(conn, args):
     q = conn.execute(qq.get_sql(), (args.quotation_id,)).fetchone()
     if not q:
         err(f"Quotation {args.quotation_id} not found")
+    _g03a_guard_read(conn, q["company_id"], "draft")
     if q["status"] != "draft":
         err(f"Cannot update: quotation is '{q['status']}' (must be 'draft')",
              suggestion="Cancel the document first, then make changes.")
@@ -944,6 +970,7 @@ def get_quotation(conn, args):
     if not q:
         err(f"Quotation {args.quotation_id} not found")
 
+    _g03a_guard_read(conn, q["company_id"])
     data = row_to_dict(q)
     qi = _t_quotation_item.as_("qi")
     i = _t_item.as_("i")
@@ -964,6 +991,7 @@ def get_quotation(conn, args):
 def list_quotations(conn, args):
     """Query quotations with filtering."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     q = _t_quotation.as_("q")
     c = _t_customer.as_("c")
     params = []
@@ -1060,6 +1088,7 @@ def convert_quotation_to_so(conn, args):
     q = conn.execute(qq.get_sql(), (args.quotation_id,)).fetchone()
     if not q:
         err(f"Quotation {args.quotation_id} not found")
+    _g03a_guard_read(conn, q["company_id"], "draft")
     if q["status"] not in ("open", "draft"):
         err(f"Cannot convert: quotation is '{q['status']}' (must be 'open' or 'draft')")
 
@@ -1226,6 +1255,7 @@ def add_sales_order(conn, args):
         err(f"Company {args.company_id} not found")
     if cust["company_id"] != args.company_id:
         err(f"Customer {args.customer_id} belongs to another company")
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     dimensions_text = _resolve_dimensions_text(conn, args)
 
@@ -1294,6 +1324,7 @@ def update_sales_order(conn, args):
     so = conn.execute(soq.get_sql(), (args.sales_order_id,)).fetchone()
     if not so:
         err(f"Sales order {args.sales_order_id} not found")
+    _g03a_guard_read(conn, so["company_id"], "draft")
     if so["status"] != "draft":
         err(f"Cannot update: sales order is '{so['status']}' (must be 'draft')",
              suggestion="Cancel the document first, then make changes.")
@@ -1396,6 +1427,7 @@ def get_sales_order(conn, args):
     if not so:
         err(f"Sales order {args.sales_order_id} not found")
 
+    _g03a_guard_read(conn, so["company_id"])
     data = row_to_dict(so)
 
     soi = _t_sales_order_item.as_("soi")
@@ -1437,6 +1469,7 @@ def get_sales_order(conn, args):
 def list_sales_orders(conn, args):
     """Query sales orders with filtering."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     so = _t_sales_order.as_("so")
     c = _t_customer.as_("c")
     params = []
@@ -1639,6 +1672,7 @@ def create_delivery_note(conn, args):
     so = conn.execute(soq.get_sql(), (args.sales_order_id,)).fetchone()
     if not so:
         err(f"Sales order {args.sales_order_id} not found")
+    _g03a_guard_read(conn, so["company_id"], "draft")
     if so["status"] == "closed":
         err("Cannot create DN: sales order is closed")
     if so["status"] not in ("confirmed", "partially_delivered", "partially_invoiced",
@@ -1788,6 +1822,7 @@ def get_delivery_note(conn, args):
     if not dn:
         err(f"Delivery note {args.delivery_note_id} not found")
 
+    _g03a_guard_read(conn, dn["company_id"])
     data = row_to_dict(dn)
 
     dni = _t_delivery_note_item.as_("dni")
@@ -1809,6 +1844,7 @@ def get_delivery_note(conn, args):
 def list_delivery_notes(conn, args):
     """Query delivery notes with filtering."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     dn = _t_delivery_note.as_("dn")
     c = _t_customer.as_("c")
     params = []
@@ -2487,6 +2523,7 @@ def create_sales_invoice(conn, args):
     si_cust = conn.execute(sicq.get_sql(), (customer_id,)).fetchone()
     if si_cust is not None and si_cust["company_id"] != company_id:
         err(f"Customer {customer_id} belongs to another company")
+    _g03a_guard_read(conn, company_id, "draft")
 
     dimensions_text = _resolve_dimensions_text(
         conn, args, parent_dimensions_text)
@@ -2579,6 +2616,7 @@ def update_sales_invoice(conn, args):
     si = conn.execute(siq.get_sql(), (args.sales_invoice_id,)).fetchone()
     if not si:
         err(f"Sales invoice {args.sales_invoice_id} not found")
+    _g03a_guard_read(conn, si["company_id"], "draft")
     if si["status"] != "draft":
         err(f"Cannot update: sales invoice is '{si['status']}' (must be 'draft')",
              suggestion="Cancel the document first, then make changes.")
@@ -2696,6 +2734,7 @@ def get_sales_invoice(conn, args):
         err(f"Sales invoice {args.sales_invoice_id} not found")
     if scope_company_id and si["company_id"] != scope_company_id:
         err(f"Sales invoice {args.sales_invoice_id} belongs to another company")
+    _g03a_guard_read(conn, si["company_id"])
 
     data = row_to_dict(si)
 
@@ -2727,6 +2766,7 @@ def get_sales_invoice(conn, args):
 def list_sales_invoices(conn, args):
     """Query sales invoices with filtering."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     si = _t_sales_invoice.as_("si")
     c = _t_customer.as_("c")
     params = []
@@ -3289,6 +3329,7 @@ def check_credit_limit(conn, args):
     ).fetchone()
     if not cust:
         err(f"Customer {args.customer_id} not found")
+    _g03a_guard_read(conn, cust["company_id"])
     cust_d = row_to_dict(cust)
     credit_limit_raw = cust_d.get("credit_limit") or "0"
     credit_limit = to_decimal(credit_limit_raw)
@@ -3798,6 +3839,7 @@ def run_dunning_cycle(conn, args):
 def list_dunning_runs(conn, args):
     """List dunning_run history, optionally filtered by customer + date range."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     q = Q.from_(_t_dunning_run).select(_t_dunning_run.star)
     bound = []
     q = q.where(_t_dunning_run.company_id == P())
@@ -4115,6 +4157,7 @@ def create_credit_note(conn, args):
     orig = conn.execute(origq.get_sql(), (args.against_invoice_id,)).fetchone()
     if not orig:
         err(f"Original invoice {args.against_invoice_id} not found")
+    _g03a_guard_read(conn, orig["company_id"], "draft")
     if orig["status"] not in ("submitted", "overdue", "partially_paid", "paid"):
         err(f"Cannot create credit note: original invoice is '{orig['status']}'")
 
@@ -4231,6 +4274,7 @@ def create_credit_note(conn, args):
 def list_credit_notes(conn, args):
     """List credit notes (sales invoices where is_return=1)."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     si = _t_sales_invoice.as_("si")
     c = _t_customer.as_("c")
     orig = _t_sales_invoice.as_("orig")
@@ -4398,6 +4442,7 @@ def add_recurring_template(conn, args):
     args.customer_id = cust_sub["id"]  # normalize to id
     if cust_sub["company_id"] != args.company_id:
         err(f"Customer {args.customer_id} belongs to another company")
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     items = _parse_json_arg(args.items, "items")
     if not items or not isinstance(items, list):
@@ -4459,6 +4504,7 @@ def update_recurring_template(conn, args):
     if not rt:
         err(f"Template {args.template_id} not found")
 
+    _g03a_guard_read(conn, rt["company_id"], "draft")
     updated_fields = []
 
     if args.frequency is not None:
@@ -4526,6 +4572,7 @@ def update_recurring_template(conn, args):
 def list_recurring_templates(conn, args):
     """List recurring invoice templates."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     rt = _t_recurring_template.as_("rt")
     params = []
     crit = (rt.company_id == P())
@@ -4917,6 +4964,7 @@ def add_blanket_order(conn, args):
     coq = Q.from_(_t_company).select(_t_company.id).where(_t_company.id == P())
     if not conn.execute(coq.get_sql(), (args.company_id,)).fetchone():
         err(f"Company {args.company_id} not found")
+    _g03a_guard_read(conn, args.company_id, "draft")
 
     if args.valid_to <= args.valid_from:
         err("--valid-to must be after --valid-from")
@@ -5020,6 +5068,7 @@ def get_blanket_order(conn, args):
     if not bo:
         err(f"Blanket order {args.blanket_order_id} not found")
 
+    _g03a_guard_read(conn, bo["company_id"])
     data = row_to_dict(bo)
 
     # Fetch items
@@ -5038,6 +5087,7 @@ def get_blanket_order(conn, args):
 def list_blanket_orders(conn, args):
     """List blanket sales orders."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     bo = _t_blanket_order.as_("bo")
     params = []
     crit = (bo.blanket_order_type == ValueWrapper("selling"))
@@ -5085,6 +5135,7 @@ def create_so_from_blanket(conn, args):
     bo = conn.execute(boq.get_sql(), (args.blanket_order_id,)).fetchone()
     if not bo:
         err(f"Blanket order {args.blanket_order_id} not found")
+    _g03a_guard_read(conn, bo["company_id"], "draft")
     if bo["status"] != "active":
         err(f"Cannot create SO: blanket order is '{bo['status']}' (must be 'active')")
     if bo["blanket_order_type"] != "selling":
@@ -5223,6 +5274,7 @@ def create_so_from_blanket(conn, args):
 def status_action(conn, args):
     """Selling summary for a company."""
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
 
     # Customer count
     ccq = (Q.from_(_t_customer).select(fn.Count("*").as_("cnt"))
@@ -5312,6 +5364,7 @@ def import_customers(conn, args):
     if not cust_company_row:
         err(f"Company {company_id} not found")
     company_currency = cust_company_row["default_currency"]
+    _g03a_guard_read(conn, company_id, "draft")
 
     errors = validate_csv(csv_real, "customer")
     if errors:
@@ -5450,6 +5503,7 @@ def list_intercompany_account_maps(conn, args):
 
     if not source_company_id:
         err("--company-id (source company) is required")
+    _g03a_guard_read(conn, source_company_id)
 
     m = _t_ic_account_map.as_("m")
     sa = _t_account.as_("sa")
@@ -5630,6 +5684,7 @@ def list_intercompany_invoices(conn, args):
     company_id = args.company_id
     if not company_id:
         err("--company-id is required")
+    _g03a_guard_read(conn, company_id)
 
     limit = int(args.limit or "20")
     offset = int(args.offset or "0")
@@ -6117,6 +6172,7 @@ def get_amendment_history(conn, args):
     if not so:
         err(f"Sales order {args.sales_order_id} not found")
 
+    _g03a_guard_read(conn, so["company_id"])
     chain = []
 
     # Walk backwards to root
@@ -6427,6 +6483,7 @@ def get_packing_slip(conn, args):
     if not ps:
         err(f"Packing slip {args.packing_slip_id} not found")
 
+    _g03a_guard_read(conn, ps["company_id"])
     data = row_to_dict(ps)
 
     psiq = (Q.from_(_t_packing_slip_item)
@@ -6447,6 +6504,7 @@ def list_packing_slips(conn, args):
     Optional: --delivery-note-id, --company-id
     """
     company_id = resolve_scope_company(conn, args.company_id, getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     ps = _t_packing_slip.as_("ps")
     q = Q.from_(ps).select(ps.star)
     params = []

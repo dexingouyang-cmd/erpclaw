@@ -82,6 +82,26 @@ VALID_PAYMENT_TYPES = ("receive", "pay", "internal_transfer")
 VALID_PARTY_TYPES = ("customer", "supplier", "employee")
 
 
+# ---------------------------------------------------------------------------
+# P-06 read/write guard (A-4.3.10.3.67, written fresh from final behavior).
+# Thin wrapper over the core access interface (erpclaw_lib.access); no
+# provider registry here, no module loader, no legacy env var. With no
+# provider the core allows (upstream default); a registered provider
+# decides, and any denial or provider failure is a uniform deny.
+# ---------------------------------------------------------------------------
+
+
+def _g03a_guard_read(conn, company_id, permission="read"):
+    """Uniform deny: nonexistent and unauthorized look identical."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_company_access(conn, company_id, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Record not accessible")
 def _party_type_registered(conn, party_type):
     """True if party_type exists in party_type_registry (M0 phase 3b source of truth)."""
     return conn.execute(
@@ -809,6 +829,7 @@ def _cash_application_invoices(conn, args, company_id, party_id, currency):
 def preview_cash_application(conn, args):
     """Propose allocations for review, without changing books or drafts."""
     company_id, party_id, currency, amount = _cash_application_inputs(conn, args)
+    _g03a_guard_read(conn, company_id)
     candidates = _cash_application_invoices(conn, args, company_id, party_id, currency)
     reference = getattr(args, "reference_number", None)
     def priority(row):
@@ -1216,6 +1237,7 @@ def get_payment(conn, args):
             getattr(args, "company_name", None))
 
     pe = _get_pe_or_err(conn, pe_id)
+    _g03a_guard_read(conn, pe["company_id"])
     if scope_company_id is not None and pe["company_id"] != scope_company_id:
         err(f"Payment entry {pe_id} belongs to another company")
     allocs = _get_allocations(conn, pe_id)
@@ -1269,6 +1291,7 @@ def list_payments(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     pe = Table("payment_entry")
     base = Q.from_(pe).where(pe.company_id == P())
@@ -1525,6 +1548,7 @@ def submit_payment(conn, args):
         err("--payment-entry-id is required")
 
     pe = _get_pe_or_err(conn, pe_id)
+    _g03a_guard_read(conn, pe["company_id"], "post")
     if pe["status"] != "draft":
         err(f"Cannot submit: payment is '{pe['status']}' (must be 'draft')")
 
@@ -1933,6 +1957,7 @@ def cancel_payment(conn, args):
         err("--payment-entry-id is required")
 
     pe = _get_pe_or_err(conn, pe_id)
+    _g03a_guard_read(conn, pe["company_id"], "post")
     if pe["status"] != "submitted":
         err(f"Cannot cancel: payment is '{pe['status']}' (must be 'submitted')")
 
@@ -2524,6 +2549,11 @@ def get_outstanding(conn, args):
                 conn, getattr(args, "company_id", None),
                 getattr(args, "company_name", None))
 
+    # bank_read requires a determinable company scope.
+    if scope_company_id is None:
+        err("Record not accessible")
+    _g03a_guard_read(conn, scope_company_id)
+
     ple = Table("payment_ledger_entry")
     bucket_type = party_ledger_rules.bucket_voucher_type_term()
     bucket_id = party_ledger_rules.bucket_voucher_id_term()
@@ -2595,6 +2625,7 @@ def get_unallocated_payments(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     q = (Q.from_(PE)
          .select(PE.id, PE.naming_series, PE.paid_amount,
@@ -3030,6 +3061,7 @@ def status(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     pe = Table("payment_entry")
     q1 = (Q.from_(pe)

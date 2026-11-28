@@ -149,6 +149,26 @@ ACCOUNT_TYPE_ROOT_TYPES = {
 }
 
 
+# ---------------------------------------------------------------------------
+# P-06 read/write guard (A-4.3.10.3.67, written fresh from final behavior).
+# Thin wrapper over the core access interface (erpclaw_lib.access); no
+# provider registry here, no module loader, no legacy env var. With no
+# provider the core allows (upstream default); a registered provider
+# decides, and any denial or provider failure is a uniform deny.
+# ---------------------------------------------------------------------------
+
+
+def _g03a_guard_read(conn, company_id, permission="read"):
+    """Uniform deny: nonexistent and unauthorized look identical."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_company_access(conn, company_id, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Record not accessible")
 def _account_type_registered_message(conn, account_type):
     """Return the refusal text for an unregistered account_type, or None if valid."""
     known = conn.execute(
@@ -532,6 +552,7 @@ def list_accounts(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     limit_val = int(args.limit or 20)
     offset_val = int(args.offset or 0)
@@ -595,6 +616,7 @@ def get_account(conn, args):
              suggestion="Use 'list accounts' to see available accounts.")
 
     acct = row_to_dict(row)
+    _g03a_guard_read(conn, acct["company_id"])
     if scope_company_id is not None and acct["company_id"] != scope_company_id:
         err(f"Account {acct_id} belongs to another company")
 
@@ -746,6 +768,7 @@ def list_gl_entries(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     g = Table("gl_entry").as_("g")
     a = Table("account").as_("a")
@@ -851,6 +874,7 @@ def list_fiscal_years(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     limit_val = int(args.limit or 20)
     offset_val = int(args.offset or 0)
@@ -888,6 +912,7 @@ def validate_period_close(conn, args):
     if not fy:
         err(f"Fiscal year {fy_id} not found")
 
+    _g03a_guard_read(conn, fy["company_id"])
     if fy["is_closed"]:
         err(f"Fiscal year '{fy['name']}' is already closed")
 
@@ -1283,6 +1308,7 @@ def list_cost_centers(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     limit_val = int(args.limit or 20)
     offset_val = int(args.offset or 0)
@@ -1376,6 +1402,7 @@ def list_budgets(conn, args):
     if not fy:
         err(f"Fiscal year {fy_id} not found")
 
+    _g03a_guard_read(conn, fy["company_id"])
     q_count = (Q.from_(t_budget).select(fn.Count("*").as_("cnt"))
                .where(t_budget.fiscal_year_id == P())
                .where(t_budget.company_id == P()))
@@ -1479,6 +1506,7 @@ def check_gl_integrity(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     g = Table("gl_entry").as_("g")
     a = Table("account").as_("a")
@@ -1660,6 +1688,7 @@ def get_account_balance_action(conn, args):
     acct = conn.execute(q.get_sql(), (acct_id,)).fetchone()
     if not acct:
         err(f"Account {acct_id} not found")
+    _g03a_guard_read(conn, acct["company_id"])
     if scope_company_id is not None and acct["company_id"] != scope_company_id:
         err(f"Account {acct_id} belongs to another company")
 

@@ -84,6 +84,26 @@ VALID_ENTRY_TYPES = (
 # Helpers
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# P-06 read/write guard (A-4.3.10.3.67, written fresh from final behavior).
+# Thin wrapper over the core access interface (erpclaw_lib.access); no
+# provider registry here, no module loader, no legacy env var. With no
+# provider the core allows (upstream default); a registered provider
+# decides, and any denial or provider failure is a uniform deny.
+# ---------------------------------------------------------------------------
+
+
+def _g03a_guard_read(conn, company_id, permission="read"):
+    """Uniform deny: nonexistent and unauthorized look identical."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_company_access(conn, company_id, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Journal entry not accessible")
 def _parse_paging(args, default_limit=20, default_offset=0):
     raw_limit = getattr(args, "limit", None)
     raw_offset = getattr(args, "offset", None)
@@ -483,6 +503,7 @@ def add_journal_entry(conn, args):
     company = conn.execute(q.get_sql(), (company_id,)).fetchone()
     if not company:
         err(f"Company {company_id} not found")
+    _g03a_guard_read(conn, company_id, "draft")
     try:
         company_currency = resolve_company_currency(conn, company_id)
     except ValueError as e:
@@ -564,6 +585,7 @@ def update_journal_entry(conn, args):
         err("--journal-entry-id is required")
 
     je = _get_je_or_err(conn, je_id)
+    _g03a_guard_read(conn, je["company_id"], "draft")
     if je["status"] != "draft":
         err(f"Cannot update: journal entry is '{je['status']}' (must be 'draft')",
              suggestion="Cancel the document first, then make changes.")
@@ -691,6 +713,7 @@ def get_journal_entry(conn, args):
             getattr(args, "company_name", None))
 
     je = _get_je_or_err(conn, je_id)
+    _g03a_guard_read(conn, je["company_id"])
     if scope_company_id is not None and je["company_id"] != scope_company_id:
         err(f"Journal entry {je_id} belongs to another company")
     lines = _get_je_lines(conn, je_id)
@@ -739,6 +762,7 @@ def list_journal_entries(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     je = Table("journal_entry")
     params = [company_id]
@@ -1149,6 +1173,7 @@ def delete_journal_entry(conn, args):
         err("--journal-entry-id is required")
 
     je = _get_je_or_err(conn, je_id)
+    _g03a_guard_read(conn, je["company_id"], "draft")
     if je["status"] != "draft":
         err(f"Cannot delete: journal entry is '{je['status']}' (only 'draft' can be deleted)",
              suggestion="Cancel the document first, then delete.")
@@ -1179,6 +1204,7 @@ def duplicate_journal_entry(conn, args):
         err("--journal-entry-id is required")
 
     je = _get_je_or_err(conn, je_id)
+    _g03a_guard_read(conn, je["company_id"], "draft")
     q_lines = Q.from_(_t_jel).select(_t_jel.star).where(_t_jel.journal_entry_id == P())
     old_lines = conn.execute(q_lines.get_sql(), (je_id,)).fetchall()
 
@@ -1492,6 +1518,7 @@ def add_expense_schedule(conn, args):
         err("--schedule-kind must be prepaid or accrual")
     if getattr(args, "auto_submit", None):
         err("Expense schedules generate drafts; submit each journal through the normal approval path")
+    _g03a_guard_read(conn, company_id, "draft")
     raw_amount = getattr(args, "amount", None)
     if not isinstance(raw_amount, str) or not re.fullmatch(
             r"[0-9]{1,18}(?:\.[0-9]{1,2})?", raw_amount):
@@ -1597,6 +1624,7 @@ def add_recurring_template(conn, args):
     company_id = args.company_id
     if not company_id:
         err("--company-id is required")
+    _g03a_guard_read(conn, company_id, "draft")
     template_name = args.template_name
     if not template_name:
         err("--template-name is required")
@@ -1690,6 +1718,7 @@ def update_recurring_template(conn, args):
     if not row:
         err(f"Recurring template {template_id} not found")
     tmpl = row_to_dict(row)
+    _g03a_guard_read(conn, tmpl["company_id"], "draft")
 
     if tmpl["status"] == "completed":
         err("Cannot update a completed template")
@@ -1807,6 +1836,7 @@ def list_recurring_templates(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     rjt = Table("recurring_journal_template")
     params = [company_id]
@@ -1855,6 +1885,7 @@ def get_recurring_template(conn, args):
         err(f"Recurring template {template_id} not found")
 
     tmpl = row_to_dict(row)
+    _g03a_guard_read(conn, tmpl["company_id"])
     # Parse lines JSON for display
     try:
         tmpl["lines"] = json.loads(tmpl["lines"])
@@ -2131,6 +2162,7 @@ def delete_recurring_template(conn, args):
     row = conn.execute(q.get_sql(), (template_id,)).fetchone()
     if not row:
         err(f"Recurring template {template_id} not found")
+    _g03a_guard_read(conn, row["company_id"], "draft")
 
     q_del = Q.from_(_t_rjt).delete().where(_t_rjt.id == P())
     conn.execute(q_del.get_sql(), (template_id,))
@@ -2297,6 +2329,7 @@ def journal_month_end_close_preview(conn, args):
     nothing: no entries, no ledger posts, no audit row.
     """
     company_id = _require_close_company(conn, args)
+    _g03a_guard_read(conn, company_id)
     month_end = _parse_month_end_date(args)
     ok(_build_month_end_preview(conn, company_id, month_end))
 

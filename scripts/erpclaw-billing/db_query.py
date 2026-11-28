@@ -105,6 +105,44 @@ _SYNC_WRITABLE_PERIOD_STATUSES = ("rated", "invoiced")
 # Helpers
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# P-06 read/write guard (A-4.3.10.3.67, written fresh from final behavior).
+# Thin wrapper over the core access interface (erpclaw_lib.access); no
+# provider registry here, no module loader, no legacy env var. With no
+# provider the core allows (upstream default); a registered provider
+# decides, and any denial or provider failure is a uniform deny.
+# ---------------------------------------------------------------------------
+
+
+def _g03a_guard_read(conn, company_id, permission="read"):
+    """Uniform deny: nonexistent and unauthorized look identical."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_company_access(conn, company_id, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Record not accessible")
+
+
+def _g03a_company_of_customer(conn, customer_id):
+    """Company that owns a customer; uniform deny when missing."""
+    q = Q.from_(T_customer).select(T_customer.company_id).where(T_customer.id == P())
+    row = conn.execute(q.get_sql(), (customer_id,)).fetchone()
+    if not row:
+        err("Record not accessible")
+    return row["company_id"]
+
+
+def _g03a_company_of_meter(conn, meter_id):
+    """Company that owns a meter, via its customer; uniform deny when missing."""
+    q = Q.from_(T_meter).select(T_meter.customer_id).where(T_meter.id == P())
+    row = conn.execute(q.get_sql(), (meter_id,)).fetchone()
+    if not row:
+        err("Record not accessible")
+    return _g03a_company_of_customer(conn, row["customer_id"])
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -273,6 +311,7 @@ def add_meter(conn, args):
     if not cust:
         err(f"Customer not found: {args.customer_id}")
 
+    _g03a_guard_read(conn, cust["company_id"], "draft")
     if args.rate_plan_id:
         q = Q.from_(T_rate_plan).select(T_rate_plan.id).where(T_rate_plan.id == P())
         rp = conn.execute(q.get_sql(), (args.rate_plan_id,)).fetchone()
@@ -316,6 +355,7 @@ def update_meter(conn, args):
     if not meter:
         err(f"Meter not found: {args.meter_id}")
 
+    _g03a_guard_read(conn, _g03a_company_of_customer(conn, meter["customer_id"]), "draft")
     set_data, params, old_values = {}, [], {}
 
     if args.name is not None:
@@ -371,6 +411,7 @@ def get_meter(conn, args):
         err(f"Meter not found: {args.meter_id}")
 
     result = row_to_dict(meter)
+    _g03a_guard_read(conn, _g03a_company_of_customer(conn, result["customer_id"]))
 
     q = (Q.from_(T_meter_reading).select(T_meter_reading.star)
          .where(T_meter_reading.meter_id == P())
@@ -397,6 +438,7 @@ def list_meters(conn, args):
     if meter_status and meter_status not in VALID_METER_STATUSES:
         err(f"Invalid status: {meter_status}. "
             f"Must be one of: {', '.join(VALID_METER_STATUSES)}")
+    _g03a_guard_read(conn, _g03a_company_of_customer(conn, args.customer_id))
     m = Table("meter")
     c = Table("customer")
     limit = int(args.limit or 20)
@@ -449,6 +491,7 @@ def add_meter_reading(conn, args):
     if not meter:
         err(f"Meter not found: {args.meter_id}")
 
+    _g03a_guard_read(conn, _g03a_company_of_customer(conn, meter["customer_id"]), "draft")
     reading_type = args.reading_type or "actual"
     if reading_type not in VALID_READING_TYPES:
         err(f"Invalid reading-type: {reading_type}. "
@@ -534,6 +577,7 @@ def list_meter_readings(conn, args):
     """List meter readings with optional date filters."""
     if not args.meter_id:
         err("--meter-id is required")
+    _g03a_guard_read(conn, _g03a_company_of_meter(conn, args.meter_id))
 
     mr = Table("meter_reading")
     params = [args.meter_id]
@@ -580,6 +624,7 @@ def add_usage_event(conn, args):
     if not meter:
         err(f"Meter not found: {args.meter_id}")
 
+    _g03a_guard_read(conn, _g03a_company_of_customer(conn, meter["customer_id"]), "draft")
     if args.idempotency_key:
         q = Q.from_(T_usage_event).select(T_usage_event.id).where(T_usage_event.idempotency_key == P())
         existing = conn.execute(q.get_sql(), (args.idempotency_key,)).fetchone()
@@ -651,6 +696,7 @@ def add_usage_events_batch(conn, args):
         if not meter:
             errors.append({"index": i, "error": f"Meter not found: {meter_id}"})
             continue
+        _g03a_guard_read(conn, _g03a_company_of_customer(conn, meter["customer_id"]), "draft")
 
         if idempotency_key:
             iq = Q.from_(T_usage_event).select(T_usage_event.id).where(T_usage_event.idempotency_key == P())
@@ -1567,6 +1613,7 @@ def rate_consumption(conn, args):
                 raise RatingError(
                     "prepaid_credit rating requires --customer-id to "
                     "preview the prepaid balance")
+            _g03a_guard_read(conn, _g03a_company_of_customer(conn, args.customer_id))
             result["prepaid"] = _apply_prepaid_deduction(
                 conn, args.customer_id, result["total_charge"],
                 preview=True)
@@ -1607,6 +1654,7 @@ def create_billing_period(conn, args):
     if not cust:
         err(f"Customer not found: {args.customer_id}")
 
+    _g03a_guard_read(conn, _g03a_company_of_customer(conn, args.customer_id), "draft")
     q = Q.from_(T_meter).select(T_meter.star).where(T_meter.id == P())
     meter = conn.execute(q.get_sql(), (args.meter_id,)).fetchone()
     if not meter:
@@ -2781,6 +2829,10 @@ _BILLING_RUN_STATUSES = ("pending", "running", "completed", "failed",
 
 def list_billing_runs(conn, args):
     """List billing runs with optional status/type/date filters (S1.3)."""
+    company_id = getattr(args, "company_id", None)
+    if not company_id:
+        err("--company-id is required")
+    _g03a_guard_read(conn, company_id)
     status = getattr(args, "status", None)
     run_type = getattr(args, "run_type", None)
     if status and status not in _BILLING_RUN_STATUSES:
@@ -2798,6 +2850,9 @@ def list_billing_runs(conn, args):
     params = []
     count_q = Q.from_(br).select(fn.Count("*").as_("cnt"))
     data_q = Q.from_(br).select(br.star)
+    count_q = count_q.where(br.company_id == P())
+    data_q = data_q.where(br.company_id == P())
+    params.append(company_id)
 
     if status:
         count_q = count_q.where(br.status == P())
@@ -2833,6 +2888,7 @@ def get_billing_run(conn, args):
     run = billing_run_lib.load_run(conn, run_id)
     if run is None:
         err(f"Billing run not found: {run_id}")
+    _g03a_guard_read(conn, run["company_id"])
     targets = billing_run_lib.list_targets(conn, run_id)
     ok({"billing_run": run, "targets": targets,
          "target_count": len(targets)})
@@ -2955,6 +3011,7 @@ def add_billing_adjustment(conn, args):
     if not bp:
         err(f"Billing period not found: {args.billing_period_id}")
 
+    _g03a_guard_read(conn, _g03a_company_of_customer(conn, bp["customer_id"]), "draft")
     adj_id = str(uuid.uuid4())
     q = (Q.into(T_billing_adjustment)
          .columns("id", "billing_period_id", "adjustment_type",
@@ -3005,6 +3062,13 @@ def list_billing_periods(conn, args):
     params = []
     limit = int(args.limit or 20)
     offset = int(args.offset or 0)
+    if args.customer_id:
+        _g03a_guard_read(conn, _g03a_company_of_customer(conn, args.customer_id))
+    elif args.meter_id:
+        _g03a_guard_read(conn, _g03a_company_of_meter(conn, args.meter_id))
+    else:
+        # No customer or meter scope: an unfiltered listing would span all companies.
+        err("Record not accessible")
 
     count_q = Q.from_(bp).select(fn.Count("*").as_("cnt"))
     data_q = (Q.from_(bp)
@@ -3072,6 +3136,7 @@ def get_billing_period(conn, args):
         err(f"Billing period not found: {args.billing_period_id}")
 
     result = row_to_dict(bp)
+    _g03a_guard_read(conn, _g03a_company_of_customer(conn, result["customer_id"]))
     q = (Q.from_(T_billing_adjustment).select(T_billing_adjustment.star)
          .where(T_billing_adjustment.billing_period_id == P())
          .orderby(T_billing_adjustment.created_at))
@@ -3108,6 +3173,7 @@ def add_prepaid_credit(conn, args):
     if not cust:
         err(f"Customer not found: {args.customer_id}")
 
+    _g03a_guard_read(conn, _g03a_company_of_customer(conn, args.customer_id), "draft")
     rate_plan_id = args.rate_plan_id
     if rate_plan_id:
         q = Q.from_(T_rate_plan).select(T_rate_plan.id).where(T_rate_plan.id == P())
@@ -3154,6 +3220,7 @@ def get_prepaid_balance(conn, args):
     """Check remaining prepaid credits for a customer."""
     if not args.customer_id:
         err("--customer-id is required")
+    _g03a_guard_read(conn, _g03a_company_of_customer(conn, args.customer_id))
 
     q = (Q.from_(T_prepaid).select(T_prepaid.star)
          .where(T_prepaid.customer_id == P())
@@ -3207,6 +3274,7 @@ def status_action(conn, args):
     cust_where = ""
 
     if args.company_id:
+        _g03a_guard_read(conn, args.company_id)
         q = Q.from_(T_company).select(T_company.id).where(T_company.id == P())
         company = conn.execute(q.get_sql(), (args.company_id,)).fetchone()
         if not company:

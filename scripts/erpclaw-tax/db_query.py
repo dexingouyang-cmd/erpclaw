@@ -68,6 +68,26 @@ supp_t = Table("supplier")
 # Helpers
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# P-06 read/write guard (A-4.3.10.3.67, written fresh from final behavior).
+# Thin wrapper over the core access interface (erpclaw_lib.access); no
+# provider registry here, no module loader, no legacy env var. With no
+# provider the core allows (upstream default); a registered provider
+# decides, and any denial or provider failure is a uniform deny.
+# ---------------------------------------------------------------------------
+
+
+def _g03a_guard_read(conn, company_id, permission="read"):
+    """Uniform deny: nonexistent and unauthorized look identical."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_company_access(conn, company_id, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Record not accessible")
 def _parse_json_arg(value, name):
     """Parse a JSON string argument, returning the parsed object or erroring."""
     if value is None:
@@ -183,6 +203,7 @@ def add_tax_template(conn, args):
     co = conn.execute(q.get_sql(), (args.company_id,)).fetchone()
     if not co:
         err(f"Company not found: {args.company_id}")
+    _g03a_guard_read(conn, args.company_id, "tax_write")
 
     lines = _parse_json_arg(args.lines, "lines")
     if not lines:
@@ -232,6 +253,7 @@ def update_tax_template(conn, args):
     if not t:
         err(f"Tax template not found: {args.tax_template_id}")
 
+    _g03a_guard_read(conn, t["company_id"], "tax_write")
     data, updated_fields = {}, []
 
     if args.name is not None:
@@ -291,6 +313,7 @@ def get_tax_template(conn, args):
     if not t:
         err(f"Tax template not found: {args.tax_template_id}")
 
+    _g03a_guard_read(conn, t["company_id"])
     data = row_to_dict(t)
     data["lines"] = _get_template_lines(conn, args.tax_template_id)
     ok(data)
@@ -300,6 +323,7 @@ def list_tax_templates(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     limit, offset = _parse_paging(args)
 
@@ -328,6 +352,7 @@ def delete_tax_template(conn, args):
     if not t:
         err(f"Tax template not found: {args.tax_template_id}")
 
+    _g03a_guard_read(conn, t["company_id"], "tax_write")
     # Check if referenced by tax rules
     q_ref = Q.from_(tr_t).select(fn.Count("*").as_("cnt")).where(tr_t.tax_template_id == P())
     ref = conn.execute(q_ref.get_sql(), (args.tax_template_id,)).fetchone()
@@ -396,6 +421,7 @@ def add_tax_rule(conn, args):
     t = conn.execute(q_tmpl.get_sql(), (args.tax_template_id,)).fetchone()
     if not t:
         err(f"Tax template not found: {args.tax_template_id}")
+    _g03a_guard_read(conn, t["company_id"], "tax_write")
 
     # At least one filter condition required
     has_filter = any([
@@ -429,6 +455,7 @@ def list_tax_rules(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     limit, offset = _parse_paging(args)
 
@@ -724,6 +751,7 @@ def add_tax_withholding_category(conn, args):
         to_decimal(args.threshold_amount)
     except (InvalidOperation, ValueError):
         err("Invalid decimal for --rate or --threshold-amount")
+    _g03a_guard_read(conn, args.company_id, "tax_write")
 
     cid = str(uuid.uuid4())
     q_cat = (
@@ -777,6 +805,7 @@ def get_withholding_details(conn, args):
     if not _sup:
         err(f"Supplier not found: {args.supplier_id}")
     supplier = row_to_dict(_sup)
+    _g03a_guard_read(conn, supplier["company_id"], "tax_read")
 
     is_1099 = bool(supplier.get("is_1099_vendor"))
     w9_on_file = bool(supplier.get("w9_on_file"))
@@ -858,6 +887,7 @@ def record_withholding_entry(conn, args):
     if not _sup:
         err(f"Supplier not found: {args.supplier_id}")
     supplier = row_to_dict(_sup)
+    _g03a_guard_read(conn, supplier["company_id"], "tax_write")
 
     cat_id = supplier.get("tax_withholding_category_id")
     if not cat_id:
@@ -900,6 +930,7 @@ def record_1099_payment(conn, args):
     if not _sup:
         err(f"Supplier not found: {args.supplier_id}")
     supplier = row_to_dict(_sup)
+    _g03a_guard_read(conn, supplier["company_id"], "tax_write")
 
     cat_id = supplier.get("tax_withholding_category_id")
     if not cat_id:
@@ -994,6 +1025,7 @@ def status_action(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     q_tt = Q.from_(tt_t).select(fn.Count("*").as_("cnt")).where(tt_t.company_id == P())
     templates = conn.execute(q_tt.get_sql(), (company_id,)).fetchone()["cnt"]

@@ -59,6 +59,26 @@ _CLOSING_VOUCHER_TYPE = "period_closing"
 # Helpers
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# P-06 read/write guard (A-4.3.10.3.67, written fresh from final behavior).
+# Thin wrapper over the core access interface (erpclaw_lib.access); no
+# provider registry here, no module loader, no legacy env var. With no
+# provider the core allows (upstream default); a registered provider
+# decides, and any denial or provider failure is a uniform deny.
+# ---------------------------------------------------------------------------
+
+
+def _g03a_guard_read(conn, company_id, permission="read"):
+    """Uniform deny: nonexistent and unauthorized look identical."""
+    from erpclaw_lib import access as _access
+    try:
+        _access.require_company_access(conn, company_id, permission)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        err("Record not accessible")
 def _d(val) -> Decimal:
     """Convert a DB value (possibly None) to Decimal."""
     if val is None:
@@ -142,6 +162,7 @@ def trial_balance(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
     if not args.to_date:
         err("--to-date is required")
 
@@ -331,6 +352,7 @@ def profit_and_loss(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
     if not args.from_date:
         err("--from-date is required")
     if not args.to_date:
@@ -454,6 +476,7 @@ def balance_sheet(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
     if not args.as_of_date:
         err("--as-of-date is required")
 
@@ -599,6 +622,7 @@ def cash_flow(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
     if not args.from_date:
         err("--from-date is required")
     if not args.to_date:
@@ -729,6 +753,7 @@ def general_ledger(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
     if not args.from_date:
         err("--from-date is required")
     if not args.to_date:
@@ -885,6 +910,7 @@ def _aging_report(conn, args, party_type_label, party_table, party_name_col="nam
     company_id = resolve_scope_company(conn,
                                        getattr(args, 'company_id', None),
                                        getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
     if not args.as_of_date:
         err("--as-of-date is required")
 
@@ -1144,6 +1170,7 @@ def flux_variance_narrative(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, "company_id", None),
                                     getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
 
     mat_amt = _parse_materiality(
         getattr(args, "materiality_amount", None), "--materiality-amount")
@@ -1250,6 +1277,7 @@ def budget_vs_actual(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     fy_t = Table("fiscal_year")
     fy_sql = (
@@ -1367,6 +1395,7 @@ def party_ledger(conn, args):
             err(f"Employee {args.party_id} belongs to another company")
     else:
         scope_company_id = party["company_id"]
+    _g03a_guard_read(conn, scope_company_id)
 
     # A party may also be tagged on the balancing cash/bank leg of a
     # payment. A party ledger is the control-account ledger, so include only
@@ -1487,6 +1516,7 @@ def tax_summary(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
     if not args.from_date:
         err("--from-date is required")
     if not args.to_date:
@@ -1546,6 +1576,7 @@ def payment_summary(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
     if not args.from_date:
         err("--from-date is required")
     if not args.to_date:
@@ -1612,6 +1643,7 @@ def gl_summary(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
     if not args.from_date:
         err("--from-date is required")
     if not args.to_date:
@@ -1659,6 +1691,7 @@ def comparative_pl(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     periods = _parse_json_arg(args.periods, "periods")
     if not periods or not isinstance(periods, list):
@@ -1773,6 +1806,7 @@ def weekly_digest(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, "company_id", None),
                                     getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
 
     comp_t = Table("company")
     found = conn.execute(
@@ -1957,6 +1991,7 @@ def status_action(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     gl_t = Table("gl_entry").as_("g")
     acct_t = Table("account").as_("a")
@@ -2031,6 +2066,7 @@ def check_overdue(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
 
     today = datetime.now().strftime("%Y-%m-%d")
 
@@ -2248,6 +2284,7 @@ def continuous_close_readiness(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, "company_id", None),
                                     getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     comp_t = Table("company")
     found = conn.execute(
         Q.from_(comp_t).select(comp_t.id)
@@ -2480,6 +2517,7 @@ def multi_dim_trial_balance(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
     if not args.to_date:
         err("--to-date is required")
     group_by = [k.strip() for k in (getattr(args, "group_by", None) or "").split(",")
@@ -2550,6 +2588,7 @@ def dimension_balance_report(conn, args):
     company_id = resolve_company_id(conn,
                                     getattr(args, 'company_id', None),
                                     getattr(args, 'company_name', None))
+    _g03a_guard_read(conn, company_id)
     key = (getattr(args, "dimension", None) or "").strip()
     if not key:
         err("--dimension K is required")
@@ -2668,6 +2707,7 @@ def nonprofit_statement_set(conn, args):
 
     company_id = resolve_company_id(conn, getattr(args, "company_id", None),
                                     getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company_id)
     start, end = getattr(args, "from_date", None), getattr(args, "to_date", None)
     try:
         if not start or not end or date.fromisoformat(start) > date.fromisoformat(end) or (
@@ -2828,6 +2868,7 @@ def sefa_readiness_report(conn, args):
     fiscal_year_id = getattr(args, "fiscal_year_id", None)
     if not company_id or not fiscal_year_id:
         err("--company-id and --fiscal-year-id are required")
+    _g03a_guard_read(conn, company_id)
     company = Table("company")
     owner = conn.execute(Q.from_(company).select(company.default_currency)
                          .where(company.id == P()).get_sql(),
@@ -2944,6 +2985,7 @@ def governmental_statement_set(conn, args):
 
     company = resolve_company_id(conn, getattr(args, "company_id", None),
                                  getattr(args, "company_name", None))
+    _g03a_guard_read(conn, company)
     start, end = getattr(args, "from_date", None), getattr(args, "to_date", None)
     try:
         if not start or not end or date.fromisoformat(start) > date.fromisoformat(end) or (
