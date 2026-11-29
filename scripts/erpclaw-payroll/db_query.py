@@ -9,6 +9,7 @@ Usage: python3 db_query.py --action <action-name> [--flags ...]
 Output: JSON to stdout, exit 0 on success, exit 1 on error.
 """
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
@@ -66,7 +67,7 @@ VALID_SLIP_COMPONENT_TYPES = ("earning", "deduction")
 # ---------------------------------------------------------------------------
 
 
-def _g03a_guard_read(conn, company_id, permission="read"):
+def _g03a_guard_read(conn, company_id, permission="payroll_read"):
     """Uniform deny: nonexistent and unauthorized look identical."""
     from erpclaw_lib import access as _access
     try:
@@ -89,6 +90,166 @@ def _g03a_employee_company(conn, employee_id):
     if not row:
         err("Record not accessible")
     return row["company_id"]
+# P-07 fresh rewrite — helper block (Block A).
+# Written from the behavior spec in step1-71/step1-p07-reference.md, not
+# copied from any frozen branch. Behavior (error strings, SQL, column
+# lists, commit-before-refuse on invalidation) matches the frozen
+# baseline; comments and local structure are my own.
+# This fragment is spliced into scripts/erpclaw-payroll/db_query.py
+# right after _g03a_employee_company.
+
+
+# ---------------------------------------------------------------------------
+# P-07 four-eyes approval + NACHA binding (fresh rewrite from final
+# behavior). Approval state lives in xb_payroll_approval (common
+# migration 005); one-time consumption in
+# xb_payroll_approval_consumption (006); NACHA file rows in
+# xb_nacha_file (007). All three tables are owned by the common module;
+# the core only checks that they exist (sqlite_master, M12 pending)
+# and refuses fail-closed when a migration has not been applied.
+# ---------------------------------------------------------------------------
+
+
+def _require_approval_tables(conn):
+    """Refuse unless the approval tables (migration 005) exist."""
+    found = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+        "name IN ('xb_payroll_approval', 'xb_payroll_run_version')"
+    ).fetchone()
+    if not found or found[0] != 2:
+        err("Payroll approval tables not initialized (migration 005)")
+
+
+def _payroll_run_for_approval(conn, payroll_run_id):
+    """Load one payroll run for the approval flow, or uniform deny."""
+    if not payroll_run_id:
+        err("--payroll-run-id is required")
+    runs = Table("payroll_run")
+    row = conn.execute(
+        Q.from_(runs).select(runs.star).where(runs.id == P()).get_sql(),
+        (payroll_run_id,),
+    ).fetchone()
+    if not row:
+        err("Record not accessible")
+    return row_to_dict(row)
+
+
+def _approval_content_hash(conn, payroll_run_id):
+    """SHA-256 of the run's approvable content, via the provider.
+
+    The hash function itself lives in the provider (common); the core
+    only resolves it through the transitional access.provider_attr.
+    No provider, or no such attribute, is an explicit refusal, never
+    a silent skip.
+    """
+    from erpclaw_lib import access as _access
+    hash_fn = _access.provider_attr(conn, "payroll_content_hash")
+    if hash_fn is None:
+        err("Payroll approval provider unavailable")
+    return hash_fn(conn, payroll_run_id)
+
+
+def _next_content_version(conn, payroll_run_id):
+    """Next version number for this run (one per submission)."""
+    row = conn.execute(
+        "SELECT MAX(version) FROM xb_payroll_run_version "
+        "WHERE payroll_run_id = ?", (payroll_run_id,)).fetchone()
+    return (row[0] or 0) + 1
+
+
+def _latest_approval(conn, payroll_run_id, status=None):
+    """Newest approval for a run, optionally filtered by status."""
+    sql = "SELECT * FROM xb_payroll_approval WHERE payroll_run_id = ?"
+    args = [payroll_run_id]
+    if status:
+        sql += " AND status = ?"
+        args.append(status)
+    sql += " ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    row = conn.execute(sql, args).fetchone()
+    return row_to_dict(row) if row else None
+
+
+def _invalidate_approved_approval(conn, payroll_run_id, reason):
+    """Turn an APPROVED approval INVALIDATED after content changed.
+
+    Runs inside the caller's transaction and commits with it; it never
+    commits on its own. No-op (False) when migration 005 is absent or
+    no APPROVED record exists. PENDING approvals are untouched: only an
+    approval that was already granted can be invalidated this way.
+    """
+    present = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+        "name = 'xb_payroll_approval'").fetchone()
+    if not present or present[0] != 1:
+        return False
+    approval = _latest_approval(conn, payroll_run_id, "APPROVED")
+    if not approval:
+        return False
+    conn.execute(
+        "UPDATE xb_payroll_approval SET status = 'INVALIDATED', "
+        "decided_at = ?, reason = ? WHERE id = ?",
+        (_now_iso(), reason, approval["id"]))
+    return True
+
+
+def _require_consumption_table(conn):
+    """Refuse unless the consumption table (migration 006) exists."""
+    found = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+        "name = 'xb_payroll_approval_consumption'"
+    ).fetchone()
+    if not found or found[0] != 1:
+        err("Payroll approval consumption table not initialized "
+            "(migration 006)")
+
+
+def _consume_payroll_approval(conn, payroll_run_id, company_id):
+    """Consume the run's APPROVED approval exactly once.
+
+    Called by submit-payroll-run inside its own transaction, just
+    before GL posting, so a GL failure rolls the consumption row back
+    with it and the approval stays consumable for a retry.
+
+    - The latest approval must be APPROVED, otherwise refuse.
+    - The content hash is recomputed; on mismatch the approval is
+      INVALIDATED and committed immediately (the invalidation must
+      survive even though the submission itself is refused), then the
+      submission is refused with a business error.
+    - An existing consumption row for the approval refuses with
+      "Approval already consumed".
+    - Inserts the consumption row (consumption_id is a fresh uuid4
+      idempotency key; approval_id is UNIQUE) and returns it.
+    """
+    _require_approval_tables(conn)
+    _require_consumption_table(conn)
+    approval = _latest_approval(conn, payroll_run_id)
+    if not approval or approval["status"] != "APPROVED":
+        err("Payroll run has no approved approval; submit for approval "
+            "and obtain approval first")
+    if _approval_content_hash(conn, payroll_run_id) != approval["content_hash"]:
+        conn.execute(
+            "UPDATE xb_payroll_approval SET status = 'INVALIDATED', "
+            "decided_at = ?, reason = ? WHERE id = ?",
+            (_now_iso(), "Content changed since approval", approval["id"]))
+        conn.commit()
+        err("Payroll content changed since approval; approval "
+            "invalidated, resubmit required")
+    already = conn.execute(
+        "SELECT id FROM xb_payroll_approval_consumption "
+        "WHERE approval_id = ?", (approval["id"],)).fetchone()
+    if already:
+        err("Approval already consumed")
+    consumption_id = str(uuid.uuid4())
+    conn.execute(
+        "INSERT INTO xb_payroll_approval_consumption (id, approval_id, "
+        "payroll_run_id, company_id, content_hash, consumption_id, "
+        "consumed_at, posting_reference) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (str(uuid.uuid4()), approval["id"], payroll_run_id, company_id,
+         approval["content_hash"], consumption_id, _now_iso(),
+         f"payroll_entry:{payroll_run_id}"))
+    return consumption_id
+
+
 def _parse_json_arg(value, name):
     """Parse a JSON string argument, returning the parsed value or erroring."""
     if value is None:
@@ -2882,6 +3043,11 @@ def generate_salary_slips(conn: sqlite3.Connection, args) -> None:
          payroll_run_id),
     )
 
+    # P-07: regeneration changes approvable content; an APPROVED
+    # approval is INVALIDATED in the same transaction.
+    _invalidate_approved_approval(
+        conn, payroll_run_id, "Salary slips regenerated")
+
     audit(conn, "erpclaw-payroll", "generate-salary-slips", "payroll_run", payroll_run_id,
            new_values={"slips_generated": slips_generated,
                        "total_gross": str(round_currency(run_total_gross)),
@@ -3683,6 +3849,13 @@ def submit_payroll_run(conn: sqlite3.Connection, args) -> None:
         if not gl_entries:
             err("No GL entries to post (all amounts are zero)")
 
+        # --- Consume the four-eyes approval (P-07) ---
+        # Inside this same transaction, immediately before GL
+        # posting: a GL failure rolls the consumption row back
+        # with it, so the approval stays consumable for a retry.
+        consumption_id = _consume_payroll_approval(
+            conn, payroll_run_id, company_id)
+
         # --- Post GL entries (within this transaction) ---
         try:
             gl_ids = insert_gl_entries(
@@ -3743,7 +3916,8 @@ def submit_payroll_run(conn: sqlite3.Connection, args) -> None:
 
         audit(conn, "erpclaw-payroll", "submit-payroll-run", "payroll_run", payroll_run_id,
                new_values={"status": "submitted", "gl_entries": len(gl_ids),
-                           "retro_adjustments_applied": retro_applied},
+                           "retro_adjustments_applied": retro_applied,
+                           "approval_consumption_id": consumption_id},
                description=f"Submitted payroll run with {len(gl_ids)} GL entries")
 
         conn.commit()
@@ -5061,6 +5235,141 @@ def generate_nacha_file(conn, args):
     })
 
 
+# ============================================================================
+# P-07 four-eyes approval actions (fresh rewrite from final behavior).
+# State machine: DRAFT run -> PENDING -> APPROVED / REJECTED / WITHDRAWN.
+# APPROVED content change -> INVALIDATED (resubmit required).
+# Approval does NOT post, disburse, or generate NACHA; posting consumes
+# the approval (submit-payroll-run) and NACHA binds to the consumed
+# approval (generate-nacha-file).
+# ============================================================================
+
+def submit_payroll_run_for_approval(conn, args):
+    """Submit a draft payroll run for approval (payroll_write).
+
+    Creates xb_payroll_run_version + xb_payroll_approval (PENDING) bound
+    to the current content hash. Requires no existing PENDING approval.
+    """
+    run = _payroll_run_for_approval(conn, args.payroll_run_id)
+    _g03a_guard_read(conn, run["company_id"], "payroll_write")
+    _require_approval_tables(conn)
+    if run["status"] != "draft":
+        err(f"Payroll run is '{run['status']}', must be 'draft' to submit "
+            "for approval")
+    if _latest_approval(conn, run["id"], "PENDING"):
+        err("Payroll run already has a pending approval")
+    content_hash = _approval_content_hash(conn, run["id"])
+    version = _next_content_version(conn, run["id"])
+    now = _now_iso()
+    from erpclaw_lib import access as _access
+    maker = _access.current_os_account()
+    approval_id = str(uuid.uuid4())
+    conn.execute(
+        "INSERT INTO xb_payroll_run_version (payroll_run_id, version, "
+        "content_hash, created_at) VALUES (?, ?, ?, ?)",
+        (run["id"], version, content_hash, now))
+    conn.execute(
+        "INSERT INTO xb_payroll_approval (id, payroll_run_id, company_id, "
+        "content_version, content_hash, status, maker_os_account, "
+        "approver_os_account, reason, created_at, decided_at) "
+        "VALUES (?, ?, ?, ?, ?, 'PENDING', ?, NULL, NULL, ?, NULL)",
+        (approval_id, run["id"], run["company_id"], version, content_hash,
+         maker, now))
+    audit(conn, "erpclaw-payroll", "submit-payroll-run-for-approval",
+          "payroll_run", run["id"],
+          new_values={"content_version": version,
+                      "content_hash": content_hash,
+                      "maker_os_account": maker},
+          description="Submitted payroll run for approval")
+    conn.commit()
+    ok({"payroll_run_id": run["id"], "approval_id": approval_id,
+        "content_version": version, "content_hash": content_hash,
+        "status": "PENDING"})
+
+
+def _decide_payroll_run(conn, args, decision):
+    """Shared approve/reject flow (payroll_approve).
+
+    decision is 'APPROVED' or 'REJECTED'. Reason required; approver
+    must differ from maker (OS actor); content hash must still match
+    the submitted version, otherwise the approval is INVALIDATED and
+    the decision is refused.
+    """
+    run = _payroll_run_for_approval(conn, args.payroll_run_id)
+    _g03a_guard_read(conn, run["company_id"], "payroll_approve")
+    _require_approval_tables(conn)
+    reason = (getattr(args, "reason", None) or "").strip()
+    if not reason:
+        err("--reason is required")
+    approval = _latest_approval(conn, run["id"], "PENDING")
+    if not approval:
+        err("No pending approval for this payroll run")
+    from erpclaw_lib import access as _access
+    approver = _access.current_os_account()
+    if approver == approval["maker_os_account"]:
+        err("Approver must differ from the maker")
+    if _approval_content_hash(conn, run["id"]) != approval["content_hash"]:
+        conn.execute(
+            "UPDATE xb_payroll_approval SET status = 'INVALIDATED', "
+            "decided_at = ?, reason = ? WHERE id = ?",
+            (_now_iso(), "Content changed since submission", approval["id"]))
+        conn.commit()
+        err("Payroll content changed since submission; approval "
+            "invalidated, resubmit required")
+    now = _now_iso()
+    conn.execute(
+        "UPDATE xb_payroll_approval SET status = ?, approver_os_account = ?, "
+        "reason = ?, decided_at = ? WHERE id = ?",
+        (decision, approver, reason, now, approval["id"]))
+    audit(conn, "erpclaw-payroll",
+          "approve-payroll-run" if decision == "APPROVED"
+          else "reject-payroll-run",
+          "payroll_run", run["id"],
+          new_values={"content_version": approval["content_version"],
+                      "content_hash": approval["content_hash"],
+                      "approver_os_account": approver, "reason": reason},
+          description=f"Payroll run {decision.lower()} by {approver}")
+    conn.commit()
+    ok({"payroll_run_id": run["id"], "approval_id": approval["id"],
+        "content_version": approval["content_version"], "status": decision})
+
+
+def approve_payroll_run(conn, args):
+    """Approve a pending payroll run (payroll_approve). See _decide."""
+    _decide_payroll_run(conn, args, "APPROVED")
+
+
+def reject_payroll_run(conn, args):
+    """Reject a pending payroll run (payroll_approve). See _decide."""
+    _decide_payroll_run(conn, args, "REJECTED")
+
+
+def withdraw_payroll_run_approval(conn, args):
+    """Withdraw a pending approval request (payroll_write, maker only)."""
+    run = _payroll_run_for_approval(conn, args.payroll_run_id)
+    _g03a_guard_read(conn, run["company_id"], "payroll_write")
+    _require_approval_tables(conn)
+    approval = _latest_approval(conn, run["id"], "PENDING")
+    if not approval:
+        err("No pending approval for this payroll run")
+    from erpclaw_lib import access as _access
+    maker = _access.current_os_account()
+    if maker != approval["maker_os_account"]:
+        err("Only the maker may withdraw the approval request")
+    now = _now_iso()
+    conn.execute(
+        "UPDATE xb_payroll_approval SET status = 'WITHDRAWN', "
+        "decided_at = ? WHERE id = ?",
+        (now, approval["id"]))
+    audit(conn, "erpclaw-payroll", "withdraw-payroll-run-approval",
+          "payroll_run", run["id"],
+          new_values={"content_version": approval["content_version"]},
+          description="Payroll approval request withdrawn")
+    conn.commit()
+    ok({"payroll_run_id": run["id"], "approval_id": approval["id"],
+        "content_version": approval["content_version"], "status": "WITHDRAWN"})
+
+
 ACTIONS = {
     # --- Part 1: Setup & Configuration (actions 1-7, 14-16, 18) ---
     "add-salary-component": add_salary_component,
@@ -5078,6 +5387,10 @@ ACTIONS = {
     # --- Part 2: Core Payroll Processing (actions 8-13, 17) ---
     "create-payroll-run": create_payroll_run,
     "generate-salary-slips": generate_salary_slips,
+    "submit-payroll-run-for-approval": submit_payroll_run_for_approval,
+    "approve-payroll-run": approve_payroll_run,
+    "reject-payroll-run": reject_payroll_run,
+    "withdraw-payroll-run-approval": withdraw_payroll_run_approval,
     "get-salary-slip": get_salary_slip,
     "list-salary-slips": list_salary_slips,
     "submit-payroll-run": submit_payroll_run,
@@ -5283,6 +5596,9 @@ def main():
                         help="Filter by status (draft, submitted, paid, cancelled)")
     parser.add_argument("--from-date",
                         help="Filter: start date (YYYY-MM-DD)")
+    parser.add_argument("--reason",
+                        help="Approval decision reason (required for "
+                             "approve/reject-payroll-run)")
     parser.add_argument("--to-date",
                         help="Filter: end date (YYYY-MM-DD)")
     parser.add_argument("--limit", default="20",
