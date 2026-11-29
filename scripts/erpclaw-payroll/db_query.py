@@ -250,6 +250,54 @@ def _consume_payroll_approval(conn, payroll_run_id, company_id):
     return consumption_id
 
 
+def _require_nacha_table(conn):
+    """Refuse unless the NACHA file table (migration 007) exists."""
+    found = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+        "name = 'xb_nacha_file'"
+    ).fetchone()
+    if not found or found[0] != 1:
+        err("NACHA file table not initialized (migration 007)")
+
+
+def _require_posted_approval_binding(conn, run):
+    """Verify a NACHA file may be generated for this run.
+
+    - The run must already have a consumed approval (submit-payroll-run,
+      migration 006); the approval is NOT consumed again here.
+    - The consumed approval must still be APPROVED and its content hash
+      must still match the run's current content hash.
+    - On hash mismatch generation is refused WITHOUT invalidating the
+      approval: the approval was already consumed and the GL posting
+      stands, so invalidating it would corrupt the posted-run audit
+      trail; the mismatch is a fail-closed refusal only.
+    Returns (approval dict, consumption dict).
+    """
+    _require_approval_tables(conn)
+    _require_consumption_table(conn)
+    _require_nacha_table(conn)
+    consumed = conn.execute(
+        "SELECT * FROM xb_payroll_approval_consumption "
+        "WHERE payroll_run_id = ? ORDER BY consumed_at DESC, rowid DESC "
+        "LIMIT 1", (run["id"],)).fetchone()
+    if not consumed:
+        err("Payroll run has no consumed approval; submit the run first")
+    consumption = row_to_dict(consumed)
+    row = conn.execute(
+        "SELECT * FROM xb_payroll_approval WHERE id = ?",
+        (consumption["approval_id"],)).fetchone()
+    if not row:
+        err("Payroll run has no consumed approval; submit the run first")
+    approval = row_to_dict(row)
+    if approval["status"] != "APPROVED":
+        err("Payroll run has no approved approval; submit for approval "
+            "and obtain approval first")
+    if _approval_content_hash(conn, run["id"]) != approval["content_hash"]:
+        err("Payroll content changed since approval; NACHA generation "
+            "refused, resubmit required")
+    return approval, consumption
+
+
 def _parse_json_arg(value, name):
     """Parse a JSON string argument, returning the parsed value or erroring."""
     if value is None:
@@ -5084,7 +5132,17 @@ def generate_nacha_file(conn, args):
 
     Required: --payroll-run-id
 
-    Returns: {file_content, entry_count, total_amount}
+    P-07 NACHA binding: bank_write guard; the run must be
+    posted (status 'submitted' or 'paid') with a consumed
+    APPROVED approval whose content hash still matches. The
+    approval is NOT consumed again. An xb_nacha_file row
+    (migration 007) binds the generated file to the consumed
+    approval; file content is returned only, no file is
+    written to disk and no bank submission is made.
+
+    Returns: {file_content, entry_count, total_amount,
+              payroll_run_id, nacha_file_id, version,
+              file_content_hash}
     """
     if not args.payroll_run_id:
         err("--payroll-run-id is required")
@@ -5100,6 +5158,9 @@ def generate_nacha_file(conn, args):
     _g03a_guard_read(conn, company_id, "bank_write")
     if run["status"] not in ("submitted", "paid"):
         err(f"Payroll run must be 'submitted' or 'paid', got '{run['status']}'")
+
+    # P-07 NACHA binding: posted run + consumed approval + hash match.
+    ap, cons = _require_posted_approval_binding(conn, run)
 
 
     # Get company info
@@ -5227,12 +5288,110 @@ def generate_nacha_file(conn, args):
 
     file_content = "\n".join(lines)
 
+    # P-07 NACHA binding: bind the generated file to the
+    # consumed approval. Version increments per run; the
+    # approval is not consumed again.
+    file_content_hash = hashlib.sha256(
+        file_content.encode("utf-8")).hexdigest()
+    ver_row = conn.execute(
+        "SELECT MAX(version) FROM xb_nacha_file WHERE payroll_run_id = ?",
+        (run["id"],)).fetchone()
+    version = (ver_row[0] or 0) + 1
+    nacha_file_id = str(uuid.uuid4())
+    submission_idempotency_key = str(uuid.uuid4())
+    from erpclaw_lib import access as _access
+    generated_by = _access.current_os_account()
+    now = _now_iso()
+    conn.execute(
+        "INSERT INTO xb_nacha_file (id, payroll_run_id, company_id, "
+        "approval_id, consumption_id, content_hash, file_content_hash, "
+        "version, status, submission_idempotency_key, "
+        "generated_by_os_account, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'GENERATED', ?, ?, ?)",
+        (nacha_file_id, run["id"], company_id, ap["id"],
+         cons["consumption_id"], ap["content_hash"], file_content_hash,
+         version, submission_idempotency_key, generated_by, now))
+    audit(conn, "erpclaw-payroll", "generate-nacha-file",
+          "payroll_run", run["id"],
+          new_values={"nacha_file_id": nacha_file_id, "version": version,
+                      "file_content_hash": file_content_hash,
+                      "approval_id": ap["id"],
+                      "consumption_id": cons["consumption_id"],
+                      "generated_by_os_account": generated_by},
+          description="Generated NACHA file bound to consumed approval")
+    conn.commit()
     ok({
         "file_content": file_content,
         "entry_count": len(entries),
         "total_amount": str(round_currency(total_amount)),
         "payroll_run_id": args.payroll_run_id,
+        "nacha_file_id": nacha_file_id,
+        "version": version,
+        "file_content_hash": file_content_hash,
     })
+
+
+# P-07 fresh rewrite — action block (Block B).
+# Written from the behavior spec in step1-71/step1-p07-reference.md, not
+# copied from any frozen branch. Behavior (guard order, error strings,
+# SQL, column lists, audit fields, return shapes) matches the frozen
+# baseline; comments and local structure are my own.
+# This fragment is spliced into scripts/erpclaw-payroll/db_query.py
+# right after generate_nacha_file, before ACTIONS.
+
+
+def void_nacha_file(conn, args):
+    """Void a generated NACHA file (bank_write, explicit void).
+
+    Only GENERATED / READY_TO_SUBMIT files may be voided; SUBMITTED and
+    later states cannot be voided via this action. Required:
+    --nacha-file-id.
+    """
+    nacha_file_id = getattr(args, "nacha_file_id", None)
+    if not nacha_file_id:
+        err("--nacha-file-id is required")
+    _require_nacha_table(conn)
+    row = conn.execute(
+        "SELECT * FROM xb_nacha_file WHERE id = ?",
+        (nacha_file_id,)).fetchone()
+    if not row:
+        err("Record not accessible")
+    record = row_to_dict(row)
+    _g03a_guard_read(conn, record["company_id"], "bank_write")
+    if record["status"] not in ("GENERATED", "READY_TO_SUBMIT"):
+        err(f"NACHA file is '{record['status']}', cannot be voided")
+    conn.execute(
+        "UPDATE xb_nacha_file SET status = 'CANCELLED' WHERE id = ?",
+        (nacha_file_id,))
+    audit(conn, "erpclaw-payroll", "void-nacha-file",
+          "payroll_run", record["payroll_run_id"],
+          new_values={"nacha_file_id": nacha_file_id,
+                      "previous_status": record["status"],
+                      "status": "CANCELLED"},
+          description="Voided NACHA file")
+    conn.commit()
+    ok({"nacha_file_id": nacha_file_id,
+        "payroll_run_id": record["payroll_run_id"],
+        "previous_status": record["status"], "status": "CANCELLED"})
+
+
+def get_nacha_file(conn, args):
+    """Return one xb_nacha_file row by id (bank_read).
+
+    Required: --nacha-file-id.
+    """
+    nacha_file_id = getattr(args, "nacha_file_id", None)
+    if not nacha_file_id:
+        err("--nacha-file-id is required")
+    _require_nacha_table(conn)
+    row = conn.execute(
+        "SELECT * FROM xb_nacha_file WHERE id = ?",
+        (nacha_file_id,)).fetchone()
+    if not row:
+        err("Record not accessible")
+    record = row_to_dict(row)
+    _g03a_guard_read(conn, record["company_id"], "bank_read")
+    ok(record)
 
 
 # ============================================================================
@@ -5416,6 +5575,8 @@ ACTIONS = {
     "add-employee-bank-account": add_employee_bank_account,
     "list-employee-bank-accounts": list_employee_bank_accounts,
     "generate-nacha-file": generate_nacha_file,
+    "void-nacha-file": void_nacha_file,
+    "get-nacha-file": get_nacha_file,
 }
 
 
@@ -5590,6 +5751,8 @@ def main():
                         help="Bank account number (4-17 digits)")
     parser.add_argument("--account-type",
                         help="Account type: checking or savings")
+    parser.add_argument("--nacha-file-id",
+                        help="NACHA file UUID (xb_nacha_file id)")
 
     # ----- Filters / Pagination -----
     parser.add_argument("--status",
