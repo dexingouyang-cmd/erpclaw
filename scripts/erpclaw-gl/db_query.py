@@ -31,6 +31,7 @@ try:
         validate_gl_entries,
         insert_gl_entries,
         reverse_gl_entries,
+        take_chain_heads,
         get_account_balance as _lib_get_account_balance,
     )
     from erpclaw_lib.voucher_types import canonical_voucher_type
@@ -1800,6 +1801,12 @@ def revalue_foreign_balances(conn, args):
     Finds all accounts with currency != company base currency,
     computes unrealized gain/loss at the as-of-date exchange rate,
     and posts revaluation journal entries.
+
+    Batch discipline (A-4.3.10.1, BR-01..05 + BR-PARTY-01..03, scheme C):
+    the write lock is taken first, then every account is prechecked
+    (rate present, party groups attributable, each planned entry set
+    valid); any failure rejects the whole batch with zero GL writes.
+    Only after every precheck passes does the write phase insert.
     """
     company_id = args.company_id
     as_of_date = args.as_of_date
@@ -1837,112 +1844,162 @@ def revalue_foreign_balances(conn, args):
     if not accounts:
         ok({"revaluations": [], "message": "No foreign currency accounts found"})
 
-    revaluations = []
-    total_gain_loss = Decimal("0")
+    # BR-01: take the write lock before any precheck or write, so the
+    # whole batch is decided and posted under one lock.
+    take_chain_heads(conn, [company_id])
 
-    for acct in accounts:
-        acct_currency = acct["currency"]
-
-        # Exact-decimal balances: each leg is summed as text with the
-        # exact-decimal sum helper (text '0' when there are no rows) and the
-        # legs are subtracted in Python with Decimal, so no binary float
-        # ever touches money.
+    # Per-account group balances. Returns {(party_type, party_id):
+    # (txn_balance, base_balance)}. The txn balance counts only rows in
+    # the account's own currency (BR-02: base-currency revaluation rows
+    # must not pollute it, or same-day reruns never converge to zero);
+    # the base balance counts all rows. Receivable/payable accounts keep
+    # one group per party (BR-PARTY-02); other accounts collapse to a
+    # single group.
+    def group_balances(acct, currency):
         t_gl = Table("gl_entry")
-        bal_q = (
+        txn_q = (
             Q.from_(t_gl)
             .select(
-                fn.Coalesce(DecimalSum(t_gl.debit), ValueWrapper("0")).as_("total_debit"),
-                fn.Coalesce(DecimalSum(t_gl.credit), ValueWrapper("0")).as_("total_credit"),
-                fn.Coalesce(DecimalSum(t_gl.debit_base), ValueWrapper("0")).as_("total_debit_base"),
-                fn.Coalesce(DecimalSum(t_gl.credit_base), ValueWrapper("0")).as_("total_credit_base"),
+                t_gl.party_type.as_("pt"), t_gl.party_id.as_("pid"),
+                fn.Coalesce(DecimalSum(t_gl.debit), ValueWrapper("0")).as_("_d"),
+                fn.Coalesce(DecimalSum(t_gl.credit), ValueWrapper("0")).as_("_c"),
             )
             .where(t_gl.account_id == P())
             .where(t_gl.is_cancelled == 0)
             .where(t_gl.posting_date <= P())
+            .where(t_gl.currency == P())
+            .groupby(t_gl.party_type, t_gl.party_id)
         )
-        bal = conn.execute(bal_q.get_sql(), (acct["id"], as_of_date)).fetchone()
+        txn = {}
+        for r in conn.execute(txn_q.get_sql(), (acct["id"], as_of_date, currency)).fetchall():
+            txn[(r["pt"], r["pid"])] = to_decimal(str(r["_d"])) - to_decimal(str(r["_c"]))
+        base_q = (
+            Q.from_(t_gl)
+            .select(
+                t_gl.party_type.as_("pt"), t_gl.party_id.as_("pid"),
+                fn.Coalesce(DecimalSum(t_gl.debit_base), ValueWrapper("0")).as_("_db"),
+                fn.Coalesce(DecimalSum(t_gl.credit_base), ValueWrapper("0")).as_("_cb"),
+            )
+            .where(t_gl.account_id == P())
+            .where(t_gl.is_cancelled == 0)
+            .where(t_gl.posting_date <= P())
+            .groupby(t_gl.party_type, t_gl.party_id)
+        )
+        base = {}
+        for r in conn.execute(base_q.get_sql(), (acct["id"], as_of_date)).fetchall():
+            base[(r["pt"], r["pid"])] = to_decimal(str(r["_db"])) - to_decimal(str(r["_cb"]))
+        if acct["account_type"] not in ("receivable", "payable"):
+            return {(None, None): (sum(txn.values(), Decimal("0")),
+                                   sum(base.values(), Decimal("0")))}
+        keys = set(txn) | set(base)
+        return {k: (txn.get(k, Decimal("0")), base.get(k, Decimal("0"))) for k in keys}
 
-        txn_balance = to_decimal(str(bal["total_debit"])) - to_decimal(str(bal["total_credit"]))
-        current_base_balance = (to_decimal(str(bal["total_debit_base"]))
-                                - to_decimal(str(bal["total_credit_base"])))
+    q_cc = (Q.from_(t_company).select(t_company.default_cost_center_id)
+            .where(t_company.id == P()))
+    cc_row = conn.execute(q_cc.get_sql(), (company_id,)).fetchone()
+    default_cc_id = cc_row["default_cost_center_id"] if cc_row else None
 
-        if txn_balance == 0:
-            continue
+    problems = []   # per-account diagnostics for whole-batch rejection (BR-04)
+    # (acct, currency, txn_balance, current_base, new_base, gain_loss, rate, legs)
+    planned = []
 
-        # Get exchange rate at as-of-date
+    for acct in accounts:
+        acct_currency = acct["currency"]
+        groups = group_balances(acct, acct_currency)
+
+        # BR-03: one rate lookup per account (backtracks up to 7 days).
         new_rate = get_exchange_rate(conn, acct_currency, base_currency, as_of_date)
         if new_rate is None:
-            revaluations.append({
-                "account": acct["name"],
-                "currency": acct_currency,
-                "skipped": True,
-                "reason": f"No exchange rate found for {acct_currency}/{base_currency} on {as_of_date}",
-            })
+            if any(txn != 0 for txn, _base in groups.values()):
+                problems.append({
+                    "account": acct["name"],
+                    "currency": acct_currency,
+                    "reason": f"No exchange rate found for {acct_currency}/{base_currency} on {as_of_date}",
+                })
             continue
 
-        # Revalued base balance
-        new_base_balance = convert_to_base(txn_balance, new_rate)
-        gain_loss = new_base_balance - current_base_balance
+        is_arap = acct["account_type"] in ("receivable", "payable")
+        for (pt, pid), (txn_balance, current_base) in sorted(
+                groups.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+            if txn_balance == 0:
+                continue
+            # BR-PARTY-01: a nonzero balance with no attributable party
+            # rejects the whole batch; fix the history data, then rerun.
+            if is_arap and (not pt or not pid):
+                problems.append({
+                    "account": acct["name"],
+                    "currency": acct_currency,
+                    "reason": (f"NULL party balance {txn_balance} {acct_currency} "
+                               "cannot be revalued (BR-PARTY-01)"),
+                })
+                continue
+            new_base = convert_to_base(txn_balance, new_rate)
+            gain_loss = new_base - current_base
+            if gain_loss == 0:
+                continue
+            amount = abs(gain_loss)
+            # BR-PARTY-03: the account leg keeps the party; the FX P&L
+            # leg carries no party (cost center only). Legs omit currency,
+            # so they post in the company base currency.
+            acct_leg = {"account_id": acct["id"]}
+            if is_arap:
+                acct_leg["party_type"] = pt
+                acct_leg["party_id"] = pid
+            fx_leg = {"account_id": fx_account_id}
+            if gain_loss > 0:
+                acct_leg.update({"debit": str(amount), "credit": "0"})
+                fx_leg.update({"debit": "0", "credit": str(amount)})
+            else:
+                acct_leg.update({"debit": "0", "credit": str(amount)})
+                fx_leg.update({"debit": str(amount), "credit": "0"})
+            if default_cc_id:
+                fx_leg["cost_center_id"] = default_cc_id
+            planned.append((acct, acct_currency, txn_balance, current_base,
+                            new_base, gain_loss, new_rate, [acct_leg, fx_leg]))
 
-        if gain_loss == 0:
-            continue
-
-        total_gain_loss += gain_loss
-        abs_gl = abs(gain_loss)
-
-        # Post revaluation GL entries (in base currency)
-        # Revaluation is a base-currency adjustment, so entries use base amounts
-        if gain_loss > 0:
-            # Gain: DR account (increase), CR FX gain/loss
-            gl_entries = [
-                {"account_id": acct["id"],
-                 "debit": str(abs_gl), "credit": "0"},
-                {"account_id": fx_account_id,
-                 "debit": "0", "credit": str(abs_gl)},
-            ]
-        else:
-            # Loss: DR FX gain/loss, CR account (decrease)
-            gl_entries = [
-                {"account_id": acct["id"],
-                 "debit": "0", "credit": str(abs_gl)},
-                {"account_id": fx_account_id,
-                 "debit": str(abs_gl), "credit": "0"},
-            ]
-
-        # FX account needs cost center (P&L account)
-        q_cc = (Q.from_(t_company).select(t_company.default_cost_center_id)
-                .where(t_company.id == P()))
-        default_cc = conn.execute(q_cc.get_sql(), (company_id,)).fetchone()
-        if default_cc and default_cc["default_cost_center_id"]:
-            gl_entries[-1]["cost_center_id"] = default_cc["default_cost_center_id"]
-
-        voucher_id = str(uuid.uuid4())
+    # Precheck every planned entry set before writing anything. The
+    # period guard rides along via validate Step 10b (period
+    # assert_period_open); a closed/frozen period fails the precheck
+    # and rejects the whole batch, same as any other failure.
+    for (acct, acct_currency, _txn, _cur, _new, _gl, _rate, legs) in planned:
         try:
-            gl_ids = insert_gl_entries(
-                conn, gl_entries,
-                voucher_type="exchange_rate_revaluation",
-                voucher_id=voucher_id,
-                posting_date=as_of_date,
-                company_id=company_id,
-                remarks=f"FX Revaluation: {acct['name']} ({acct_currency})",
-            )
-            revaluations.append({
-                "account": acct["name"],
-                "currency": acct_currency,
-                "txn_balance": str(txn_balance),
-                "old_base_balance": str(current_base_balance),
-                "new_base_balance": str(new_base_balance),
-                "gain_loss": str(gain_loss),
-                "exchange_rate": str(new_rate),
-                "gl_entries": len(gl_ids),
-            })
+            validate_gl_entries(conn, legs, company_id, as_of_date,
+                                voucher_type="exchange_rate_revaluation")
         except ValueError as e:
-            revaluations.append({
-                "account": acct["name"],
-                "currency": acct_currency,
-                "skipped": True,
-                "reason": str(e),
-            })
+            problems.append({"account": acct["name"], "currency": acct_currency,
+                             "reason": str(e)})
+
+    if problems:
+        conn.rollback()
+        err("FX revaluation batch rejected (BR-01 whole-batch atomicity): "
+            + "; ".join(f"{p['account']}: {p['reason']}" for p in problems))
+
+    # All prechecks passed: write phase. Any failure rolls back all.
+    revaluations = []
+    total_gain_loss = Decimal("0")
+    for (acct, acct_currency, txn_balance, current_base, new_base,
+         gain_loss, new_rate, legs) in planned:
+        voucher_id = str(uuid.uuid4())
+        gl_ids = insert_gl_entries(
+            conn, legs,
+            voucher_type="exchange_rate_revaluation",
+            voucher_id=voucher_id,
+            posting_date=as_of_date,
+            company_id=company_id,
+            remarks=f"FX Revaluation: {acct['name']} ({acct_currency})",
+        )
+        # BR-05: total counts only accounts actually posted.
+        total_gain_loss += gain_loss
+        revaluations.append({
+            "account": acct["name"],
+            "currency": acct_currency,
+            "txn_balance": str(txn_balance),
+            "old_base_balance": str(current_base),
+            "new_base_balance": str(new_base),
+            "gain_loss": str(gain_loss),
+            "exchange_rate": str(new_rate),
+            "gl_entries": len(gl_ids),
+        })
 
     conn.commit()
 
