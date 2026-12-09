@@ -1,3 +1,8 @@
+# Modified 2026-12-09 by dexingouyang-cmd (private build, ERPClaw CN-HK spec v3.0 section 0.3):
+# The publisher check in _load_entry_point now accepts the allowed publishers
+# (ALLOWED_PUBLISHERS) instead of only PUBLISHER; the refusal wording keeps
+# the upstream tone, with "not AvanSaber" replaced by "not in the allowed
+# publishers".
 """Plugin loader, registry, slots and per-books installs.
 
 Plugins are found through the `erpclaw.plugins` entry-point group. Each one
@@ -33,7 +38,8 @@ from . import approval_scope
 from .common import Ctx
 from .contracts import Contract, Money, Service, WriteContract, moves_money, no_date_reason_problem
 from .declarations import OwedSource, Poll
-from .manifest import (EFFECTS, FIRST_PARTY_DISTRIBUTIONS, PUBLISHER, SERVICE_EFFECTS, Manifest, artifact_digest,
+from .manifest import (ALLOWED_PUBLISHERS, EFFECTS, FIRST_PARTY_DISTRIBUTIONS, PUBLISHER, SERVICE_EFFECTS,
+                       Manifest, artifact_digest,
                        parse_use)
 from .plugin_text import say
 
@@ -741,9 +747,9 @@ def _load_entry_point(ep) -> Plugin:
         raise PluginRefused(f"entry point {ep.name} ({dist}) is not a Plugin with a manifest")
     if obj.name == "core":
         raise _refuse(obj.name, "uses the reserved name core", "Rename the plugin.")
-    if obj.manifest.publisher != PUBLISHER:
-        raise _refuse(obj.name, f"publisher {obj.manifest.publisher!r} is not {PUBLISHER!r}",
-                      "Only first-party plugins run in this version.")
+    if obj.manifest.publisher not in ALLOWED_PUBLISHERS:
+        raise _refuse(obj.name, f"publisher {obj.manifest.publisher!r} is not in the allowed publishers",
+                      "Only allowed publishers run in this version.")
     if canonicalize_name(obj.manifest.distribution) != dist:
         raise _refuse(obj.name, f"manifest names distribution {obj.manifest.distribution}, but it comes from {dist}",
                       "Fix the manifest's distribution.")

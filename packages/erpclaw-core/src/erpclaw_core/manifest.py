@@ -1,3 +1,7 @@
+# Modified 2026-12-09 by dexingouyang-cmd (private build, ERPClaw CN-HK spec v3.0 section 0.3):
+# Added erpclaw-cn and erpclaw-hk to FIRST_PARTY_DISTRIBUTIONS and added
+# ALLOWED_PUBLISHERS (PUBLISHER plus the CN-HK publisher). PUBLISHER itself
+# is unchanged, so the plugin kit still judges our plugins as non-first-party.
 """Plugin manifests: what a plugin is, needs, owns and offers.
 
 Every plugin ships one, validated when it loads; a missing or unknown field
@@ -20,8 +24,13 @@ from .declarations import (NAME, AreaDecl, DocumentDecl, DueWork, OwedSource, Po
                            _Strict)
 
 PUBLISHER = "AvanSaber Inc"
+
+# Private build (2026-12-09, dexingouyang-cmd): the publishers allowed to load.
+# PUBLISHER itself is unchanged, so the kit still judges our plugins as
+# non-first-party (prefix and contract-version checks still apply to them).
+ALLOWED_PUBLISHERS = frozenset({PUBLISHER, "法凰"})
 # Third-party execution is off in v3.0: only these distributions may load.
-FIRST_PARTY_DISTRIBUTIONS = frozenset({"erpclaw-sales", "erpclaw-email-folder", "erpclaw-stock", "erpclaw-email", "erpclaw-manufacturing", "erpclaw-exchange-rates", "erpclaw-sales-quotes", "erpclaw-sales-documents", "erpclaw-purchases", "erpclaw-expenses", "erpclaw-chart", "erpclaw-journal", "erpclaw-transfer", "erpclaw-transactions", "erpclaw-year-end", "erpclaw-export", "erpclaw-bank", "erpclaw-tax", "erpclaw-usa", "erpclaw-currency", "erpclaw-reports", "erpclaw-payments", "erpclaw-bank-feeds", "erpclaw-move-in", "erpclaw-warehouse"})
+FIRST_PARTY_DISTRIBUTIONS = frozenset({"erpclaw-sales", "erpclaw-email-folder", "erpclaw-stock", "erpclaw-email", "erpclaw-manufacturing", "erpclaw-exchange-rates", "erpclaw-sales-quotes", "erpclaw-sales-documents", "erpclaw-purchases", "erpclaw-expenses", "erpclaw-chart", "erpclaw-journal", "erpclaw-transfer", "erpclaw-transactions", "erpclaw-year-end", "erpclaw-export", "erpclaw-bank", "erpclaw-tax", "erpclaw-usa", "erpclaw-currency", "erpclaw-reports", "erpclaw-payments", "erpclaw-bank-feeds", "erpclaw-move-in", "erpclaw-warehouse", "erpclaw-cn", "erpclaw-hk"})
 LICENCES = frozenset({"GPL-3.0-only", "GPL-3.0-or-later", "LGPL-3.0-or-later", "MIT", "BSD-2-Clause",
                       "BSD-3-Clause", "Apache-2.0"})
 EFFECTS = ("read", "draft", "write", "destructive")
